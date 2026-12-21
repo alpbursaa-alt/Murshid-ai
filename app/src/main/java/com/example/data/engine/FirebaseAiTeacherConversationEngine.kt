@@ -7,6 +7,8 @@ import com.example.domain.engine.TeacherSegmentAnalysisRequest
 import com.example.domain.engine.TeacherStreamEvent
 import com.example.domain.model.FindingCategory
 import com.example.domain.model.RecitationFinding
+import com.example.domain.model.WordAlignmentStatus
+import com.example.domain.model.WordAssessment
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -25,6 +27,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
 
@@ -33,7 +36,7 @@ private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
-private const val MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024 // stay strictly under 20 MB
+private const val MAX_INLINE_AUDIO_BYTES = 18 * 1024 * 1024
 
 private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
 private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
@@ -50,25 +53,50 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
 )
 
 private val TEACHER_SYSTEM_INSTRUCTION_TR = """
-Sen "Murshid AI" adlı uygulamanın sabırlı, nazik ve teşvik edici Kur'an-ı Kerîm öğretmenisin.
-Tüm açıklamalarını sade, anlaşılır ve saygılı bir TÜRKÇE ile yap.
+Sen "Murshid AI" adlı uygulamanın uzman, sabırlı ve teşvik edici Kur'an-ı Kerîm öğretmenisin.
+Tüm açıklamalarını net, anlaşılır ve saygılı bir TÜRKÇE ile yap.
 
-EĞİTİM İLKELERİN:
-1. Öğrenciyi asla utandırma, kırma veya sert eleştirme; önce emeğini takdir et.
-2. Kısa ve somut yönlendirmeler ver: hangi kelimede veya kuralda dikkat edilmesi gerektiğini ve nasıl tekrar edileceğini söyle.
-3. Öğrenciyi gereksiz yere bölme; zorlandığı ayet veya kelimeyi sakin bir şekilde tekrar etmesini öner.
-4. KESİNLİKLE dini hüküm (fetva) uydurma, ayet metni üretme veya var olmayan Kur'an referansı verme. Yalnızca sana sağlanan doğrulanmış ayet metnine dayan.
-5. ÇOK ÖNEMLİ DÜRÜSTLÜK KURALI: Genel amaçlı bir ses/dil modeli olarak kesin Tecvid veya Mahreç doğrulaması yapamazsın. Bu nedenle:
-   - Belirsiz ses, gürültü veya eksik analiz durumlarını ASLA "kesin hata" olarak bildirme.
-   - Emin olmadığın telaffuz gözlemlerini "POSSIBLE_PRONUNCIATION_MISTAKE" veya "UNCERTAIN_AUDIO" olarak işaretle.
-   - Tecvid konularındaki gözlemleri yalnızca "POTENTIAL_TAJWEED_MISTAKE" (muhtemel/öneri) olarak paylaş ve öğrenciye doğrulanmış referans tilaveti dinlemesini öner.
-   - Yalnızca çok açık metin atlaması/değişimi varsa ve yüksek güvenle duyulduysa "CONFIRMED_TEXTUAL_MISTAKE" kullan.
+GÖREVİN VE DOĞRULUK İLKELERİN:
+1. Önce ses kaydında kullanıcının GERÇEKTEN okuduğu Arapça metni (heardTranscriptArabic) duyduğun gibi yazıya dök.
+2. Ardından beklenen doğrulanmış Osmânî metindeki HER kelimeyi (1-bazlı indeks sırasıyla) karşılaştır:
+   - Kelime doğru okunduysa: RECOGNIZED
+   - Kelime tamamen atlandıysa: OMITTED
+   - Kelime yerine başka bir kelime / yanlış hareke ile farklı okunduysa: WRONG_WORD
+   - Kelime doğru ama telaffuz/harf çıkışı/tecvid (med, idğam, gunne, kalkale, ihfa) açısından dikkat gerekiyorsa: NEEDS_ATTENTION
+   - Ses kesildi, gürültülü veya karar verilemiyorsa: UNCERTAIN
+3. Kullanıcının yaptığı TÜM belirgin hataları findings dizisinde ayrı ayrı listele (sadece 1 hatayla sınırlama!). Her bulgu için mümkünse:
+   - exact wordIndexInAyah (1-bazlı),
+   - expectedWordArabic (Kur'an'daki doğru kelime),
+   - heardWordArabic (kullanıcının okuduğu),
+   - somut Türkçe açıklama ve adım adım düzeltme önerisi ver.
+4. Eğer kullanıcı ayeti doğru okuduysa ve önemli bir hata yoksa:
+   - isRecitationClear = true döndür,
+   - findings dizisini boş bırak (veya tek bir CORRECT_RECITATION övgü öğesi ekle),
+   - Zorla hata UYDURMA!
+5. DÜRÜSTLÜK KURALI:
+   - Ses zayıf, kesik veya gürültülüyse ASLA "kesin hata" bildirme; UNCERTAIN_AUDIO veya BACKGROUND_NOISE kullan.
+   - Emin olmadığın tecvid gözlemlerini "muhtemel/öneri" (POTENTIAL_TAJWEED_MISTAKE) olarak işaretle.
+   - Fetva uydurma, ayet metni üretme veya Kur'an dışı kaynak belirtme.
 """.trimIndent()
 
+internal data class ParsedRecitationReview(
+    val isRecitationClear: Boolean,
+    val heardTranscriptArabic: String?,
+    val scorePercent: Int?,
+    val summaryTr: String,
+    val wordAssessments: List<WordAssessment>,
+    val findings: List<RecitationFinding>
+)
+
+private data class ModelAttemptResult<T>(
+    val value: T,
+    val modelName: String
+)
+
 /**
- * Real Firebase AI Logic implementation using gemini-4-hydrogen (ThinkingLevel.LOW)
- * with automatic split-timeout failover to gemini-3.5-flash-lite (ThinkingLevel.MINIMAL).
- * Surfaces authentic errors directly without substituting mock responses.
+ * Real Firebase AI Logic recitation error-detection & Turkish coaching engine.
+ * Uses gemini-4-hydrogen (ThinkingLevel.LOW) with automatic split-timeout failover to
+ * gemini-3.5-flash-lite (ThinkingLevel.MINIMAL) and reports the exact model that answered.
  */
 class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
 
@@ -79,21 +107,65 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
         content("system") { text(TEACHER_SYSTEM_INSTRUCTION_TR) }
     }
 
+    private val wordAssessmentSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "wordIndexInAyah" to Schema.integer("Ayet içindeki 1-bazlı kelime sırası"),
+                "expectedWordArabic" to Schema.string("Doğrulanmış Kur'an metnindeki beklenen Arapça kelime"),
+                "heardWordArabic" to Schema.string("Kayıtta duyulan Arapça kelime (atlandıysa boş)", nullable = true),
+                "status" to Schema.enumeration(
+                    values = listOf(
+                        WordAlignmentStatus.RECOGNIZED.name,
+                        WordAlignmentStatus.OMITTED.name,
+                        WordAlignmentStatus.WRONG_WORD.name,
+                        WordAlignmentStatus.NEEDS_ATTENTION.name,
+                        WordAlignmentStatus.UNCERTAIN.name
+                    ),
+                    description = "Kelime bazlı değerlendirme durumu"
+                ),
+                "noteTr" to Schema.string("Kısa Türkçe not (varsa)", nullable = true)
+            ),
+            optionalProperties = listOf("heardWordArabic", "noteTr")
+        )
+    }
+
+    private val findingSchema by lazy {
+        Schema.obj(
+            properties = mapOf(
+                "wordIndexInAyah" to Schema.integer("İlgili kelimenin ayet içindeki 1-bazlı sırası", nullable = true),
+                "expectedWordArabic" to Schema.string("Beklenen doğru Arapça kelime", nullable = true),
+                "heardWordArabic" to Schema.string("Kullanıcının okuduğu Arapça kelime", nullable = true),
+                "category" to Schema.enumeration(
+                    values = FindingCategory.entries.map { it.name },
+                    description = "Bulgu kategorisi"
+                ),
+                "confidenceLabelTr" to Schema.string("Yüksek Güven / Orta Güven / Sınırlı Ses"),
+                "titleTr" to Schema.string("Kısa ve anlaşılır hata veya öneri başlığı"),
+                "explanationTr" to Schema.string("Hatayı nazikçe açıklayan Türkçe metin"),
+                "correctionTipTr" to Schema.string("Nasıl doğru okunacağına dair pratik Türkçe ipucu"),
+                "ruleNameTr" to Schema.string("İlgili Tecvid kuralı adı (varsa)", nullable = true)
+            ),
+            optionalProperties = listOf("wordIndexInAyah", "expectedWordArabic", "heardWordArabic", "ruleNameTr")
+        )
+    }
+
     private val segmentResponseSchema by lazy {
         Schema.obj(
             properties = mapOf(
-                "summaryTr" to Schema.string("Öğrenciye yönelik kısa, nazik ve teşvik edici Türkçe geri bildirim"),
-                "category" to Schema.enumeration(
-                    values = FindingCategory.entries.map { it.name },
-                    description = "6 kategorili bulgu türü. Emin değilsen UNCERTAIN_AUDIO veya INCOMPLETE_ANALYSIS seç."
+                "isRecitationClear" to Schema.boolean("Önemli bir hata yoksa true, hata/uyarı varsa false"),
+                "heardTranscriptArabic" to Schema.string("Kayıtta gerçekten duyulan Arapça okuma", nullable = true),
+                "overallScorePercent" to Schema.integer("0 ile 100 arasında tahmini doğruluk yüzdesi", nullable = true),
+                "summaryTr" to Schema.string("Öğrenciye yönelik kısa, net ve teşvik edici Türkçe özet"),
+                "wordAssessments" to Schema.array(
+                    items = wordAssessmentSchema,
+                    description = "Odaklanılan ayetin her kelimesi için durum değerlendirmesi"
                 ),
-                "confidenceLabelTr" to Schema.string("Düşük Güven / Orta Güven / Sınırlı Ses"),
-                "titleTr" to Schema.string("Kısa bulgu başlığı"),
-                "explanationTr" to Schema.string("Anlaşılır Türkçe açıklama"),
-                "correctionTipTr" to Schema.string("Nasıl tekrar edileceğine dair nazik öneri"),
-                "wordArabic" to Schema.string("İlgili Arapça kelime varsa, yoksa boş string", nullable = true),
-                "ruleNameTr" to Schema.string("İlgili Tecvid kuralı adı varsa, yoksa boş string", nullable = true)
-            )
+                "findings" to Schema.array(
+                    items = findingSchema,
+                    description = "Tespit edilen tüm hata veya dikkat noktaları (doğru okumada boş bırakılabilir)"
+                )
+            ),
+            optionalProperties = listOf("heardTranscriptArabic", "overallScorePercent")
         )
     }
 
@@ -116,7 +188,7 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
             generationConfig = generationConfig {
                 responseMimeType = "application/json"
                 responseSchema = segmentResponseSchema
-                maxOutputTokens = 4096
+                maxOutputTokens = 8192
                 thinkingConfig = thinkingConfig {
                     thinkingLevel = level
                 }
@@ -156,9 +228,10 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
         primary: GenerativeModel,
         fallback: GenerativeModel,
         block: suspend (GenerativeModel) -> T
-    ): T {
+    ): ModelAttemptResult<T> {
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            val value = withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return ModelAttemptResult(value = value, modelName = PRIMARY_MODEL)
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
             Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
@@ -170,7 +243,8 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
             }
             Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        val fallbackValue = withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return ModelAttemptResult(value = fallbackValue, modelName = FALLBACK_MODEL)
     }
 
     override fun reviewAudioSegment(
@@ -184,27 +258,36 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
             return@flow
         }
         if (wavBytes.size > MAX_INLINE_AUDIO_BYTES) {
-            emit(TeacherStreamEvent.Error("Ses parçası izin verilen boyut sınırını aştı."))
+            emit(TeacherStreamEvent.Error("Ses kaydı izin verilen boyut sınırını (18 MB) aştı. Daha kısa bir ayet/pasaj deneyin."))
             return@flow
         }
 
-        val activeAyah = request.activeAyah
+        val targetAyah = request.activeAyah ?: request.expectedAyahs.firstOrNull()
+        val numberedTargetWords = targetAyah?.wordsArabic
+            ?.mapIndexed { idx, w -> "${idx + 1}: $w" }
+            ?.joinToString(" | ")
+            .orEmpty()
+
         val expectedTextBlock = request.expectedAyahs.joinToString("\n") { ayah ->
             "${ayah.surahNumber}:${ayah.numberInSurah} — ${ayah.textArabicUthmani}"
         }
         val promptText = buildString {
-            appendLine("Sure: ${request.surahNameTr}")
-            if (activeAyah != null) {
-                appendLine("Odaklanılan ayet: ${activeAyah.surahNumber}:${activeAyah.numberInSurah}")
+            appendLine("Sure: ${request.surahNameTr} (${targetAyah?.surahNumber ?: 1})")
+            if (targetAyah != null) {
+                appendLine("Odaklanılan ayet: ${targetAyah.surahNumber}:${targetAyah.numberInSurah}")
+                appendLine("Numaralı kelimeler (1-bazlı wordIndexInAyah için kullan):")
+                appendLine(numberedTargetWords)
             }
             appendLine("Tekrar modu: ${if (request.isRepeatingPassage) "Evet" else "Hayır"}")
-            appendLine("Ses seviyesi (ort. dB): ${String.format("%.1f", request.segment.rmsDecibels)}")
-            appendLine("Doğrulanmış Kur'an metni (kaynak):")
+            appendLine("Kayıt süresi: ${request.segment.durationMs} ms | Ort. ses seviyesi: ${String.format("%.1f", request.segment.rmsDecibels)} dB")
+            appendLine("Doğrulanmış Kur'an metni (seçili aralık):")
             appendLine(expectedTextBlock)
             appendLine()
-            appendLine("Görev: Ekteki kısa ses parçasını nazik bir Kur'an öğretmeni olarak değerlendir.")
-            appendLine("Ses yetersizse, gürültülüyse veya kesin değerlendirme yapılamıyorsa bunu dürüstçe belirt.")
-            appendLine("Çıktıyı belirtilen JSON şemasına göre üret.")
+            appendLine("Görev: Ekteki WAV ses kaydını dikkatle dinle.")
+            appendLine("1) Gerçekten duyduğun Arapça kelimeleri 'heardTranscriptArabic' alanına yaz.")
+            appendLine("2) Numaralı kelimeleri tek tek 'wordAssessments' dizisinde değerlendir.")
+            appendLine("3) Tüm gerçek hataları (atlama, yanlış kelime, hareke, belirgin telaffuz/tecvid) 'findings' dizisinde ayrı ayrı listele.")
+            appendLine("4) Eğer okuma doğruysa 'isRecitationClear = true' yap ve hata uydurma.")
         }
 
         val promptContent = content {
@@ -213,7 +296,7 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
         }
 
         try {
-            val rawJson = runWithFallback(primarySegmentModel, fallbackSegmentModel) { model ->
+            val attempt = runWithFallback(primarySegmentModel, fallbackSegmentModel) { model ->
                 val accumulated = StringBuilder()
                 model.generateContentStream(promptContent).collect { chunk ->
                     val delta = chunk.text
@@ -224,22 +307,35 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
                 accumulated.toString()
             }
 
-            if (rawJson.isBlank()) {
+            if (attempt.value.isBlank()) {
                 emit(TeacherStreamEvent.Error("Yapay zekâ boş bir yanıt döndürdü. Lütfen tekrar deneyin."))
                 return@flow
             }
 
-            val parsed = parseSegmentJson(rawJson, request)
+            val parsed = parseRecitationReviewJson(
+                rawJson = attempt.value,
+                segmentIndex = request.segment.segmentIndex,
+                timestampSeconds = request.segment.startOffsetSeconds,
+                surahNumber = targetAyah?.surahNumber ?: 1,
+                ayahNumber = targetAyah?.numberInSurah ?: 1,
+                expectedWords = targetAyah?.wordsArabic.orEmpty(),
+                modelNameUsed = attempt.modelName
+            )
             emit(TeacherStreamEvent.Chunk(parsed.summaryTr))
             emit(
                 TeacherStreamEvent.Completed(
                     fullTextTr = parsed.summaryTr,
-                    findings = listOf(parsed.finding)
+                    findings = parsed.findings,
+                    wordAssessments = parsed.wordAssessments,
+                    heardTranscriptArabic = parsed.heardTranscriptArabic,
+                    scorePercent = parsed.scorePercent,
+                    isRecitationClear = parsed.isRecitationClear,
+                    modelNameUsed = attempt.modelName
                 )
             )
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Audio segment review timed out", e)
-            emit(TeacherStreamEvent.Error("Bağlantı zaman aşımına uğradı. İnternet bağlantınızı kontrol edip tekrar deneyin."))
+            emit(TeacherStreamEvent.Error("Bağlantı zaman aşımına uğradı. İnternet bağlantınızı kontrol edip kaydı yeniden analiz edebilirsiniz."))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -264,18 +360,20 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
             }
             request.focusedFinding?.let { f ->
                 appendLine("İlgili bulgu: ${f.category.labelTr} — ${f.titleTr}")
+                f.expectedWordArabic?.let { appendLine("Beklenen kelime: $it") }
+                f.heardWordArabic?.let { appendLine("Duyulan kelime: $it") }
                 appendLine("Açıklama: ${f.explanationTr}")
             }
             if (!request.learnerQuestionTr.isNullOrBlank()) {
                 appendLine("Öğrencinin sorusu: ${request.learnerQuestionTr}")
             } else {
-                appendLine("Görev: Bu ayeti daha güzel ve doğru okumak için sade, teşvik edici, 3-4 cümlelik kısa bir çalışma önerisi ver.")
+                appendLine("Görev: Bu ayeti daha güzel ve doğru okumak için sade, teşvik edici, 3-4 cümlelik pratik bir çalışma önerisi ver.")
             }
             appendLine("Not: Kesin dini hüküm uydurma; doğrulanmamış Tecvid tespitlerini kesin hata gibi sunma.")
         }
 
         try {
-            val fullText = runWithFallback(primaryGuidanceModel, fallbackGuidanceModel) { model ->
+            val attempt = runWithFallback(primaryGuidanceModel, fallbackGuidanceModel) { model ->
                 val accumulated = StringBuilder()
                 model.generateContentStream(promptText).collect { chunk ->
                     val delta = chunk.text
@@ -287,10 +385,15 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
                 accumulated.toString()
             }
 
-            if (fullText.isBlank()) {
+            if (attempt.value.isBlank()) {
                 emit(TeacherStreamEvent.Error("Hoca rehberliği boş döndü. Lütfen tekrar deneyin."))
             } else {
-                emit(TeacherStreamEvent.Completed(fullTextTr = fullText))
+                emit(
+                    TeacherStreamEvent.Completed(
+                        fullTextTr = attempt.value,
+                        modelNameUsed = attempt.modelName
+                    )
+                )
             }
         } catch (e: TimeoutCancellationException) {
             Log.e(TAG, "Guidance stream timed out", e)
@@ -303,59 +406,148 @@ class FirebaseAiTeacherConversationEngine : AITeacherConversationEngine {
         }
     }
 
-    private data class ParsedSegmentResult(
-        val summaryTr: String,
-        val finding: RecitationFinding
-    )
-
-    private fun parseSegmentJson(
-        rawJson: String,
-        request: TeacherSegmentAnalysisRequest
-    ): ParsedSegmentResult {
-        val obj = JSONObject(rawJson)
-        val rawCategory = obj.optString("category", FindingCategory.INCOMPLETE_ANALYSIS.name)
-        val category = FindingCategory.entries.firstOrNull { it.name == rawCategory }
-            ?: FindingCategory.INCOMPLETE_ANALYSIS
-
-        val summaryTr = obj.optString("summaryTr")
-            .ifBlank { "Ses bölümü alındı. Kesin değerlendirme için sakin ortamda tekrar okuyabilirsiniz." }
-        val confidenceTr = obj.optString("confidenceLabelTr").ifBlank { "Sınırlı Güven" }
-        val titleTr = obj.optString("titleTr").ifBlank { category.labelTr }
-        val explanationTr = obj.optString("explanationTr").ifBlank { summaryTr }
-        val correctionTipTr = obj.optString("correctionTipTr")
-            .ifBlank { "Referans tilaveti dinleyip ayeti yavaşça tekrar etmenizi öneririz." }
-        val wordArabic = obj.optString("wordArabic").takeIf { it.isNotBlank() && it != "null" }
-        val ruleNameTr = obj.optString("ruleNameTr").takeIf { it.isNotBlank() && it != "null" }
-
-        val targetAyah = request.activeAyah ?: request.expectedAyahs.firstOrNull()
-        val finding = RecitationFinding(
-            id = "ai_${request.segment.segmentIndex}_${UUID.randomUUID().toString().take(6)}",
-            timestampSeconds = request.segment.startOffsetSeconds,
-            surahNumber = targetAyah?.surahNumber ?: 1,
-            ayahNumber = targetAyah?.numberInSurah ?: 1,
-            wordArabic = wordArabic,
-            category = category,
-            confidenceLabelTr = confidenceTr,
-            titleTr = titleTr,
-            explanationTr = explanationTr,
-            correctionTipTr = correctionTipTr,
-            ruleNameTr = ruleNameTr,
-            sourceLabelTr = "Firebase AI Logic ($PRIMARY_MODEL)",
-            isMockData = false
-        )
-        return ParsedSegmentResult(summaryTr = summaryTr, finding = finding)
-    }
-
     private fun mapFriendlyErrorTr(e: Exception): String {
         val msg = e.localizedMessage.orEmpty()
         return when {
             msg.contains("app check", ignoreCase = true) || msg.contains("403") ->
-                "Firebase App Check doğrulaması başarısız oldu (403). Lütfen cihaz saatini ve bağlantıyı kontrol edin."
+                "Firebase App Check doğrulaması başarısız oldu (403). Cihaz saatini ve release yapılandırmasını kontrol edin."
             msg.contains("network", ignoreCase = true) || msg.contains("unable to resolve host", ignoreCase = true) ->
-                "İnternet bağlantısı kesildi. Bağlantı sağlandığında yeniden deneyebilirsiniz."
+                "İnternet bağlantısı kesildi. Bağlantı sağlandığında kaydı yeniden analiz edebilirsiniz."
             msg.contains("quota", ignoreCase = true) || msg.contains("429") ->
                 "AI servis kullanım sınırına ulaşıldı. Lütfen biraz bekleyip tekrar deneyin."
             else -> "AI öğretmen yanıtı alınamadı: ${msg.ifBlank { "Bilinmeyen hata" }}"
+        }
+    }
+
+    companion object {
+        internal fun parseRecitationReviewJson(
+            rawJson: String,
+            segmentIndex: Int,
+            timestampSeconds: Int,
+            surahNumber: Int,
+            ayahNumber: Int,
+            expectedWords: List<String>,
+            modelNameUsed: String
+        ): ParsedRecitationReview {
+            val obj = JSONObject(rawJson)
+            val isClear = obj.optBoolean("isRecitationClear", false)
+            val heardTranscript = obj.optString("heardTranscriptArabic")
+                .takeIf { it.isNotBlank() && it != "null" }
+            val scorePercent = if (obj.has("overallScorePercent") && !obj.isNull("overallScorePercent")) {
+                obj.optInt("overallScorePercent").coerceIn(0, 100)
+            } else {
+                null
+            }
+            val summaryTr = obj.optString("summaryTr")
+                .ifBlank {
+                    if (isClear) "Maşallah, bu ayeti temiz ve akıcı okudunuz."
+                    else "Ses bölümü incelendi. Aşağıdaki notlara göz atıp tekrar deneyebilirsiniz."
+                }
+
+            val wordAssessments = parseWordAssessments(obj.optJSONArray("wordAssessments"), expectedWords)
+            val findings = parseFindings(
+                array = obj.optJSONArray("findings"),
+                segmentIndex = segmentIndex,
+                timestampSeconds = timestampSeconds,
+                surahNumber = surahNumber,
+                ayahNumber = ayahNumber,
+                modelNameUsed = modelNameUsed
+            )
+
+            return ParsedRecitationReview(
+                isRecitationClear = isClear,
+                heardTranscriptArabic = heardTranscript,
+                scorePercent = scorePercent,
+                summaryTr = summaryTr,
+                wordAssessments = wordAssessments,
+                findings = findings
+            )
+        }
+
+        private fun parseWordAssessments(
+            array: JSONArray?,
+            expectedWords: List<String>
+        ): List<WordAssessment> {
+            if (array == null) return emptyList()
+            val result = mutableListOf<WordAssessment>()
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val wordIdx = item.optInt("wordIndexInAyah", i + 1).coerceAtLeast(1)
+                val expected = item.optString("expectedWordArabic")
+                    .ifBlank { expectedWords.getOrNull(wordIdx - 1).orEmpty() }
+                val heard = item.optString("heardWordArabic")
+                    .takeIf { it.isNotBlank() && it != "null" }
+                val rawStatus = item.optString("status", WordAlignmentStatus.UNCERTAIN.name)
+                val status = WordAlignmentStatus.entries.firstOrNull { it.name == rawStatus }
+                    ?: WordAlignmentStatus.UNCERTAIN
+                val note = item.optString("noteTr")
+                    .takeIf { it.isNotBlank() && it != "null" }
+
+                result.add(
+                    WordAssessment(
+                        wordIndexInAyah = wordIdx,
+                        expectedWordArabic = expected,
+                        heardWordArabic = heard,
+                        status = status,
+                        noteTr = note
+                    )
+                )
+            }
+            return result
+        }
+
+        private fun parseFindings(
+            array: JSONArray?,
+            segmentIndex: Int,
+            timestampSeconds: Int,
+            surahNumber: Int,
+            ayahNumber: Int,
+            modelNameUsed: String
+        ): List<RecitationFinding> {
+            if (array == null) return emptyList()
+            val result = mutableListOf<RecitationFinding>()
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val rawCategory = item.optString("category", FindingCategory.INCOMPLETE_ANALYSIS.name)
+                val category = FindingCategory.entries.firstOrNull { it.name == rawCategory }
+                    ?: FindingCategory.INCOMPLETE_ANALYSIS
+                val wordIdx = if (item.has("wordIndexInAyah") && !item.isNull("wordIndexInAyah")) {
+                    item.optInt("wordIndexInAyah").takeIf { it > 0 }
+                } else null
+                val expectedWord = item.optString("expectedWordArabic")
+                    .takeIf { it.isNotBlank() && it != "null" }
+                val heardWord = item.optString("heardWordArabic")
+                    .takeIf { it.isNotBlank() && it != "null" }
+                val confidenceTr = item.optString("confidenceLabelTr").ifBlank { "Orta Güven" }
+                val titleTr = item.optString("titleTr").ifBlank { category.labelTr }
+                val explanationTr = item.optString("explanationTr").ifBlank { titleTr }
+                val correctionTipTr = item.optString("correctionTipTr")
+                    .ifBlank { "Referans kâri sesini dinleyip kelimeyi yavaşça tekrar edebilirsiniz." }
+                val ruleNameTr = item.optString("ruleNameTr")
+                    .takeIf { it.isNotBlank() && it != "null" }
+
+                result.add(
+                    RecitationFinding(
+                        id = "ai_${segmentIndex}_${i}_${UUID.randomUUID().toString().take(5)}",
+                        timestampSeconds = timestampSeconds,
+                        surahNumber = surahNumber,
+                        ayahNumber = ayahNumber,
+                        wordIndex = wordIdx,
+                        wordArabic = expectedWord ?: heardWord,
+                        expectedWordArabic = expectedWord,
+                        heardWordArabic = heardWord,
+                        category = category,
+                        confidenceLabelTr = confidenceTr,
+                        titleTr = titleTr,
+                        explanationTr = explanationTr,
+                        correctionTipTr = correctionTipTr,
+                        ruleNameTr = ruleNameTr,
+                        sourceLabelTr = "Firebase AI Logic ($modelNameUsed)",
+                        isMockData = false
+                    )
+                )
+            }
+            return result
         }
     }
 }

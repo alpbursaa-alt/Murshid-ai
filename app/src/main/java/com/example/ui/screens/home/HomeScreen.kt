@@ -73,6 +73,7 @@ private data class QuickModuleItem(
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
+    userName: String = "",
     onNavigate: (String) -> Unit,
     onContinueReading: (Int, Int) -> Unit,
     onOpenSettings: () -> Unit,
@@ -81,6 +82,7 @@ fun HomeScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var showGoalDialog by remember { mutableStateOf(false) }
     val greeting = remember { personalizedTurkishGreeting() }
+    val trLocale = remember { java.util.Locale.forLanguageTag("tr-TR") }
 
     val modules = remember {
         listOf(
@@ -216,7 +218,11 @@ fun HomeScreen(
                         ) {
                             Column {
                                 Text(
-                                    text = "SELÂMÜN ALEYKÜM • ${greeting.uppercase()}",
+                                    text = if (userName.isNotBlank()) {
+                                        "SELÂMÜN ALEYKÜM, ${userName.uppercase(trLocale)} • ${greeting.uppercase(trLocale)}"
+                                    } else {
+                                        "SELÂMÜN ALEYKÜM • ${greeting.uppercase(trLocale)}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = GoldAntique,
                                     fontWeight = FontWeight.SemiBold,

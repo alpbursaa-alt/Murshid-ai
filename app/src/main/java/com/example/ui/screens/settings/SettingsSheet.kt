@@ -7,19 +7,35 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
@@ -37,6 +53,9 @@ import kotlinx.coroutines.launch
 class SettingsViewModel(
     private val settingsRepository: SettingsRepository
 ) : ViewModel() {
+    val loadedPreferences: StateFlow<AppPreferences?> = settingsRepository.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val preferences: StateFlow<AppPreferences> = settingsRepository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
 
@@ -51,6 +70,17 @@ class SettingsViewModel(
     fun setArabicFontSize(sizeSp: Float) {
         viewModelScope.launch { settingsRepository.setArabicFontSizeSp(sizeSp) }
     }
+
+    fun setUserName(name: String) {
+        viewModelScope.launch { settingsRepository.setUserName(name) }
+    }
+
+    fun completeOnboarding(userName: String) {
+        viewModelScope.launch {
+            settingsRepository.setUserName(userName)
+            settingsRepository.setOnboardingCompleted(true)
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,8 +90,12 @@ fun MurshidSettingsSheet(
     onDismiss: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onShowTranslationChange: (Boolean) -> Unit,
-    onArabicFontSizeChange: (Float) -> Unit
+    onArabicFontSizeChange: (Float) -> Unit,
+    onUserNameSave: (String) -> Unit
 ) {
+    val focusManager = LocalFocusManager.current
+    var draftName by remember(preferences.userName) { mutableStateOf(preferences.userName) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow
@@ -69,6 +103,7 @@ fun MurshidSettingsSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp)
         ) {
@@ -79,12 +114,62 @@ fun MurshidSettingsSheet(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Tema, Türkçe meâl ve Arapça mushaf yazı boyutunu özelleştirin.",
+                text = "İsminiz, tema, Türkçe meâl ve Arapça mushaf yazı boyutunu özelleştirin.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "Adınız (Selamlama)",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = draftName,
+                    onValueChange = { if (it.length <= 40) draftName = it },
+                    placeholder = { Text("Örn: Ahmet") },
+                    leadingIcon = { Icon(Icons.Outlined.Person, contentDescription = null) },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Words,
+                        imeAction = ImeAction.Done
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = {
+                            onUserNameSave(draftName.trim())
+                            focusManager.clearFocus()
+                        }
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("settings_name_input")
+                )
+                Button(
+                    onClick = {
+                        onUserNameSave(draftName.trim())
+                        focusManager.clearFocus()
+                    },
+                    enabled = draftName.trim() != preferences.userName.trim(),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("settings_save_name_button")
+                ) {
+                    Text("Kaydet")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            ManuscriptDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
             Text(
                 text = "Tema Seçimi",
                 style = MaterialTheme.typography.titleSmall,

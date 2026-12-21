@@ -21,6 +21,10 @@ interface QuranRepository {
     fun observeTajweedAnnotationsForAyah(surahNumber: Int, ayahNumber: Int): Flow<List<TajweedAnnotation>>
     fun observeRecitationReferencesForSurah(surahNumber: Int): Flow<List<RecitationReference>>
     fun observeDatabaseStatus(): Flow<QuranDatabaseStatus>
+    fun observeCachedSurahNumbers(): Flow<Set<Int>>
+    suspend fun downloadAllSurahsForOffline(
+        onProgress: (com.example.domain.model.BulkDownloadState) -> Unit
+    ): com.example.domain.model.BulkDownloadState
     suspend fun importBundledTestDataset(): DataResult<DatasetImportSummary>
     suspend fun importQuranDatasetJson(rawJson: String): DataResult<DatasetImportSummary>
     suspend fun importRecitationMetadataJson(rawJson: String): DataResult<RecitationImportSummary>

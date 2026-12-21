@@ -90,7 +90,12 @@ sealed class TeacherStreamEvent {
     data class Chunk(val accumulatedTextTr: String) : TeacherStreamEvent()
     data class Completed(
         val fullTextTr: String,
-        val findings: List<RecitationFinding> = emptyList()
+        val findings: List<RecitationFinding> = emptyList(),
+        val wordAssessments: List<com.example.domain.model.WordAssessment> = emptyList(),
+        val heardTranscriptArabic: String? = null,
+        val scorePercent: Int? = null,
+        val isRecitationClear: Boolean = false,
+        val modelNameUsed: String? = null
     ) : TeacherStreamEvent()
     data class Error(val messageTr: String) : TeacherStreamEvent()
 }

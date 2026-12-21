@@ -33,6 +33,12 @@ interface QuranDao {
     @Query("SELECT COUNT(*) FROM ayahs")
     fun observeAyahCount(): Flow<Int>
 
+    @Query("SELECT DISTINCT surahNumber FROM ayahs ORDER BY surahNumber ASC")
+    fun observeCachedSurahNumbers(): Flow<List<Int>>
+
+    @Query("SELECT DISTINCT surahNumber FROM ayahs ORDER BY surahNumber ASC")
+    suspend fun getCachedSurahNumbersOnce(): List<Int>
+
     @Query("SELECT COUNT(*) FROM quran_words")
     fun observeWordCount(): Flow<Int>
 

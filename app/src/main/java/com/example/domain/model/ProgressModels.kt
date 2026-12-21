@@ -61,5 +61,7 @@ data class AppPreferences(
     val arabicFontSizeSp: Float = 28f,
     val lastReadSurahNumber: Int = 1,
     val lastReadAyahNumber: Int = 1,
-    val lastReadSurahNameTr: String = "Fâtiha"
+    val lastReadSurahNameTr: String = "Fâtiha",
+    val userName: String = "",
+    val hasCompletedOnboarding: Boolean = false
 )

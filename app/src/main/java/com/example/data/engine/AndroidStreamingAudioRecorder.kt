@@ -8,6 +8,7 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import androidx.core.content.ContextCompat
 import com.example.domain.model.AudioSegment
+import com.example.domain.model.RecitationCaptureMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +28,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.log10
 import kotlin.math.sqrt
 
@@ -45,14 +47,14 @@ sealed class StreamingRecorderState {
 }
 
 /**
- * Foreground-only AudioRecord streaming capturer.
- * Captures 16 kHz mono 16-bit PCM ONLY when explicitly started by the user and emits
- * manageable ~3-second WAV-wrapped segments with RMS level & noise estimation.
+ * Foreground-only AudioRecord capturer supporting:
+ * 1) AYAH_BY_AYAH: Records a complete ayah without mid-word slicing; emits on explicit finish.
+ * 2) CONTINUOUS_VAD: Uses pause/silence detection (VadSegmentDecider) to slice cleanly at waqf pauses.
  */
 class AndroidStreamingAudioRecorder(
     private val context: Context,
     private val sampleRateHz: Int = 16_000,
-    private val segmentDurationMs: Long = 3_200L
+    private val maxAyahDurationMs: Long = 90_000L
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -64,8 +66,8 @@ class AndroidStreamingAudioRecorder(
 
     private val _segments = MutableSharedFlow<AudioSegment>(
         replay = 0,
-        extraBufferCapacity = 4,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
+        extraBufferCapacity = 8,
+        onBufferOverflow = BufferOverflow.SUSPEND
     )
     val segments: SharedFlow<AudioSegment> = _segments.asSharedFlow()
 
@@ -73,7 +75,11 @@ class AndroidStreamingAudioRecorder(
     private var audioRecord: AudioRecord? = null
     private val isPaused = AtomicBoolean(false)
     private val isRunning = AtomicBoolean(false)
+    private val emitOnStop = AtomicBoolean(false)
+    private val activeTargetAyah = AtomicInteger(-1)
 
+    @Volatile
+    private var currentMode: RecitationCaptureMode = RecitationCaptureMode.AYAH_BY_AYAH
     private var elapsedMs: Long = 0L
     private var segmentIndex: Int = 0
 
@@ -83,7 +89,10 @@ class AndroidStreamingAudioRecorder(
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-    fun start(): Boolean {
+    fun start(
+        mode: RecitationCaptureMode = RecitationCaptureMode.AYAH_BY_AYAH,
+        targetAyahNumber: Int? = null
+    ): Boolean {
         if (!hasMicrophonePermission()) {
             _state.value = StreamingRecorderState.Error(
                 "Mikrofon izni verilmedi. Lütfen mikrofon erişimine izin verin."
@@ -94,6 +103,10 @@ class AndroidStreamingAudioRecorder(
             if (isPaused.get()) resume()
             return true
         }
+
+        currentMode = mode
+        emitOnStop.set(false)
+        activeTargetAyah.set(targetAyahNumber ?: -1)
 
         val channelConfig = AudioFormat.CHANNEL_IN_MONO
         val encoding = AudioFormat.ENCODING_PCM_16BIT
@@ -152,11 +165,12 @@ class AndroidStreamingAudioRecorder(
         _state.value = StreamingRecorderState.Recording
 
         val bytesPerMs = (sampleRateHz * 2L) / 1000L // 16-bit mono = 2 bytes/sample
-        val targetSegmentBytes = (segmentDurationMs * bytesPerMs).toInt()
-        val readShorts = ShortArray(minBuf / 2)
+        val maxAyahBytes = (maxAyahDurationMs * bytesPerMs).toInt()
+        val readShorts = ShortArray(maxOf(minBuf / 2, 1024))
 
         recordJob = scope.launch {
-            val segmentBuffer = ByteArrayOutputStream(targetSegmentBytes + 2048)
+            val vadDecider = VadSegmentDecider()
+            val segmentBuffer = ByteArrayOutputStream(32 * 1024)
             var segmentStartOffsetSec = 0
             var segmentRmsAccumulator = 0.0
             var segmentRmsCount = 0
@@ -166,6 +180,54 @@ class AndroidStreamingAudioRecorder(
                 repeat(28) { addLast(0.06f) }
             }
             var lastTickMs = System.currentTimeMillis()
+
+            fun flushSegment(minDurationMs: Long, forceEmitEvenIfQuiet: Boolean = false) {
+                val minBytes = (minDurationMs * bytesPerMs).toInt()
+                if (segmentBuffer.size() < minBytes) {
+                    segmentBuffer.reset()
+                    segmentRmsAccumulator = 0.0
+                    segmentRmsCount = 0
+                    highEnergyFrames = 0
+                    totalFrames = 0
+                    vadDecider.reset()
+                    return
+                }
+
+                val pcm = segmentBuffer.toByteArray()
+                val avgDb = if (segmentRmsCount > 0) {
+                    (segmentRmsAccumulator / segmentRmsCount).toFloat()
+                } else 0f
+                val isClipped = avgDb > 84f && highEnergyFrames >= (totalFrames * 0.92)
+                val isQuiet = avgDb < 30f && !vadDecider.hasMeaningfulSpeech()
+                val isLikelyNoise = isClipped || (isQuiet && !forceEmitEvenIfQuiet)
+
+                val wav = PcmToWavConverter.pcmToWav(
+                    pcmBytes = pcm,
+                    sampleRateHz = sampleRateHz,
+                    channels = 1,
+                    bitsPerSample = 16
+                )
+                val targetAyah = activeTargetAyah.get().takeIf { it > 0 }
+                _segments.tryEmit(
+                    AudioSegment(
+                        segmentIndex = segmentIndex++,
+                        pcm16kMonoBytes = pcm,
+                        wavBytes = wav,
+                        durationMs = (pcm.size / bytesPerMs).coerceAtLeast(1L),
+                        startOffsetSeconds = segmentStartOffsetSec,
+                        rmsDecibels = avgDb,
+                        isLikelyNoise = isLikelyNoise,
+                        targetAyahNumber = targetAyah
+                    )
+                )
+
+                segmentBuffer.reset()
+                segmentRmsAccumulator = 0.0
+                segmentRmsCount = 0
+                highEnergyFrames = 0
+                totalFrames = 0
+                vadDecider.reset()
+            }
 
             try {
                 while (isActive && isRunning.get()) {
@@ -177,7 +239,7 @@ class AndroidStreamingAudioRecorder(
 
                     val readCount = recorder.read(readShorts, 0, readShorts.size)
                     val nowMs = System.currentTimeMillis()
-                    val deltaMs = (nowMs - lastTickMs).coerceIn(0L, 500L)
+                    val deltaMs = (nowMs - lastTickMs).coerceIn(1L, 500L)
                     lastTickMs = nowMs
 
                     if (readCount < 0) {
@@ -187,13 +249,12 @@ class AndroidStreamingAudioRecorder(
                         break
                     }
                     if (readCount == 0) {
-                        delay(20L)
+                        delay(15L)
                         continue
                     }
 
                     elapsedMs += deltaMs
 
-                    // Convert samples to little-endian PCM bytes and compute RMS energy
                     var sumSquares = 0.0
                     val chunkBytes = ByteBuffer.allocate(readCount * 2).order(ByteOrder.LITTLE_ENDIAN)
                     for (i in 0 until readCount) {
@@ -225,68 +286,36 @@ class AndroidStreamingAudioRecorder(
                     totalFrames++
                     if (db >= 42.0) highEnergyFrames++
 
-                    if (segmentBuffer.size() >= targetSegmentBytes) {
-                        val pcm = segmentBuffer.toByteArray()
-                        val avgDb = if (segmentRmsCount > 0) {
-                            (segmentRmsAccumulator / segmentRmsCount).toFloat()
-                        } else 0f
-                        val isLikelyNoise = avgDb < 34f ||
-                            (avgDb > 82f && highEnergyFrames >= (totalFrames * 0.9))
+                    val frameMs = (readCount.toLong() * 1000L) / sampleRateHz.toLong()
+                    val shouldCut = vadDecider.onFrame(db = db, frameDurationMs = frameMs)
 
-                        val wav = PcmToWavConverter.pcmToWav(
-                            pcmBytes = pcm,
-                            sampleRateHz = sampleRateHz,
-                            channels = 1,
-                            bitsPerSample = 16
-                        )
-
-                        _segments.tryEmit(
-                            AudioSegment(
-                                segmentIndex = segmentIndex++,
-                                pcm16kMonoBytes = pcm,
-                                wavBytes = wav,
-                                durationMs = (pcm.size / bytesPerMs).coerceAtLeast(1L),
-                                startOffsetSeconds = segmentStartOffsetSec,
-                                rmsDecibels = avgDb,
-                                isLikelyNoise = isLikelyNoise
-                            )
-                        )
-
-                        segmentBuffer.reset()
-                        segmentRmsAccumulator = 0.0
-                        segmentRmsCount = 0
-                        highEnergyFrames = 0
-                        totalFrames = 0
+                    if (currentMode == RecitationCaptureMode.CONTINUOUS_VAD) {
+                        if (shouldCut && vadDecider.hasMeaningfulSpeech()) {
+                            flushSegment(minDurationMs = 900L)
+                        } else if (segmentBuffer.size() >= (15_000L * bytesPerMs).toInt()) {
+                            flushSegment(minDurationMs = 900L)
+                        }
+                    } else {
+                        // AYAH_BY_AYAH safety cap so inline WAV stays far below 20 MB
+                        if (segmentBuffer.size() >= maxAyahBytes) {
+                            flushSegment(minDurationMs = 600L, forceEmitEvenIfQuiet = true)
+                            isRunning.set(false)
+                            break
+                        }
                     }
                 }
 
-                // Emit tail segment if substantial audio (>= 1.2s) was buffered on clean stop
-                val minTailBytes = (1_200L * bytesPerMs).toInt()
-                if (segmentBuffer.size() >= minTailBytes && !isPaused.get()) {
-                    val pcm = segmentBuffer.toByteArray()
-                    val avgDb = if (segmentRmsCount > 0) {
-                        (segmentRmsAccumulator / segmentRmsCount).toFloat()
-                    } else 0f
-                    val wav = PcmToWavConverter.pcmToWav(
-                        pcmBytes = pcm,
-                        sampleRateHz = sampleRateHz,
-                        channels = 1,
-                        bitsPerSample = 16
-                    )
-                    _segments.tryEmit(
-                        AudioSegment(
-                            segmentIndex = segmentIndex++,
-                            pcm16kMonoBytes = pcm,
-                            wavBytes = wav,
-                            durationMs = (pcm.size / bytesPerMs).coerceAtLeast(1L),
-                            startOffsetSeconds = segmentStartOffsetSec,
-                            rmsDecibels = avgDb,
-                            isLikelyNoise = avgDb < 34f
-                        )
-                    )
+                // On explicit stop/submit ("Kontrol Et") or clean tail in continuous mode
+                if (emitOnStop.get()) {
+                    flushSegment(minDurationMs = 500L, forceEmitEvenIfQuiet = true)
+                } else if (currentMode == RecitationCaptureMode.CONTINUOUS_VAD && !isPaused.get()) {
+                    if (vadDecider.hasMeaningfulSpeech()) {
+                        flushSegment(minDurationMs = 700L)
+                    }
                 }
             } finally {
                 isRunning.set(false)
+                emitOnStop.set(false)
                 cleanupRecorder()
                 if (_state.value !is StreamingRecorderState.Error) {
                     _state.value = StreamingRecorderState.Idle
@@ -295,6 +324,26 @@ class AndroidStreamingAudioRecorder(
         }
 
         return true
+    }
+
+    fun updateTargetAyah(ayahNumber: Int?) {
+        activeTargetAyah.set(ayahNumber ?: -1)
+    }
+
+    /**
+     * Stops recording and forces the full buffered ayah recording to be emitted for AI analysis.
+     */
+    suspend fun finishAndEmit(targetAyahNumber: Int? = null) {
+        if (targetAyahNumber != null) {
+            activeTargetAyah.set(targetAyahNumber)
+        }
+        emitOnStop.set(true)
+        isRunning.set(false)
+        isPaused.set(false)
+        recordJob?.join()
+        recordJob = null
+        cleanupRecorder()
+        _state.value = StreamingRecorderState.Idle
     }
 
     fun pause() {
@@ -311,22 +360,26 @@ class AndroidStreamingAudioRecorder(
         }
     }
 
-    suspend fun stopAndAwait() {
+    suspend fun stopAndAwait(emitTail: Boolean = false) {
+        emitOnStop.set(emitTail)
         isRunning.set(false)
         isPaused.set(false)
-        recordJob?.cancelAndJoin()
+        recordJob?.join()
         recordJob = null
         cleanupRecorder()
         _state.value = StreamingRecorderState.Idle
     }
 
-    fun stop() {
+    fun stop(emitTail: Boolean = false) {
+        emitOnStop.set(emitTail)
         isRunning.set(false)
         isPaused.set(false)
-        recordJob?.cancel()
-        recordJob = null
-        cleanupRecorder()
-        _state.value = StreamingRecorderState.Idle
+        if (!emitTail) {
+            recordJob?.cancel()
+            recordJob = null
+            cleanupRecorder()
+            _state.value = StreamingRecorderState.Idle
+        }
     }
 
     fun resetError() {

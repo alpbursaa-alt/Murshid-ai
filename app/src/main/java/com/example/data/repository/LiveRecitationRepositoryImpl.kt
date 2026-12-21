@@ -2,22 +2,20 @@ package com.example.data.repository
 
 import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.StreamingRecorderState
+import com.example.data.engine.WordAssessmentMerger
 import com.example.domain.engine.AITeacherConversationEngine
-import com.example.domain.engine.PhoneticAnalysisEngine
-import com.example.domain.engine.QuranSpeechRecognitionEngine
-import com.example.domain.engine.QuranWordAlignmentEngine
 import com.example.domain.engine.ReferenceRecitationProvider
-import com.example.domain.engine.TajweedAssessmentEngine
 import com.example.domain.engine.TeacherGuidanceRequest
 import com.example.domain.engine.TeacherSegmentAnalysisRequest
 import com.example.domain.engine.TeacherStreamEvent
 import com.example.domain.model.AlignedQuranWord
-import com.example.domain.model.AnalysisMode
 import com.example.domain.model.AudioSegment
 import com.example.domain.model.Ayah
 import com.example.domain.model.DataResult
+import com.example.domain.model.FindingCategory
 import com.example.domain.model.LiveRecitationSessionSnapshot
 import com.example.domain.model.PracticeType
+import com.example.domain.model.RecitationCaptureMode
 import com.example.domain.model.RecitationFinding
 import com.example.domain.model.RecitationReference
 import com.example.domain.model.RecitationSessionState
@@ -32,30 +30,28 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
-import kotlin.math.sin
 
+/**
+ * Production Live Quran Teacher repository.
+ * - Real microphone + Firebase AI Logic (Gemini) ONLY (no mock/demo mode).
+ * - Supports all 114 Surahs (auto-loads & caches via QuranRepository).
+ * - Uses a sequential Channel queue so in-flight AI analyses are never dropped.
+ * - Preserves the last failed recording for one-tap retry.
+ */
 class LiveRecitationRepositoryImpl(
     private val quranRepository: QuranRepository,
     private val learningProgressRepository: LearningProgressRepository,
     private val audioRecorder: AndroidStreamingAudioRecorder,
     private val referenceRecitationProvider: ReferenceRecitationProvider,
-    private val realSpeechEngine: QuranSpeechRecognitionEngine,
-    private val realAlignmentEngine: QuranWordAlignmentEngine,
-    private val realPhoneticEngine: PhoneticAnalysisEngine,
-    private val realTajweedEngine: TajweedAssessmentEngine,
-    private val realTeacherEngine: AITeacherConversationEngine,
-    private val mockSpeechEngine: QuranSpeechRecognitionEngine,
-    private val mockAlignmentEngine: QuranWordAlignmentEngine,
-    private val mockTeacherEngine: AITeacherConversationEngine
+    private val realTeacherEngine: AITeacherConversationEngine
 ) : LiveRecitationRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -63,27 +59,39 @@ class LiveRecitationRepositoryImpl(
     private val _session = MutableStateFlow(LiveRecitationSessionSnapshot())
     override val session: StateFlow<LiveRecitationSessionSnapshot> = _session.asStateFlow()
 
+    private val analysisQueue = Channel<AudioSegment>(capacity = Channel.UNLIMITED)
+
     private var telemetryJob: Job? = null
     private var segmentCollectorJob: Job? = null
+    private var analysisWorkerJob: Job? = null
     private var recorderStateJob: Job? = null
-    private var mockLoopJob: Job? = null
+    private var surahsObserverJob: Job? = null
+    private var cachedSurahsObserverJob: Job? = null
     private var guidanceJob: Job? = null
-    private var segmentAnalysisJob: Job? = null
-
-    private var isMockPaused: Boolean = false
-    private var mockElapsedSeconds: Int = 0
-    private var mockSegmentIdx: Int = 0
 
     init {
         observeRecorderStreams()
+        observeSurahCatalog()
+        startSequentialAnalysisWorker()
+    }
+
+    private fun observeSurahCatalog() {
+        surahsObserverJob = scope.launch {
+            quranRepository.observeSurahs().collect { list ->
+                _session.update { it.copy(availableSurahs = list) }
+            }
+        }
+        cachedSurahsObserverJob = scope.launch {
+            quranRepository.observeCachedSurahNumbers().collect { cached ->
+                _session.update { it.copy(cachedSurahNumbers = cached) }
+            }
+        }
     }
 
     private fun observeRecorderStreams() {
         telemetryJob = scope.launch {
             audioRecorder.telemetry.collect { telemetry ->
-                if (_session.value.mode == AnalysisMode.FIREBASE_AI_LOGIC &&
-                    _session.value.sessionState.isActiveCapture
-                ) {
+                if (_session.value.sessionState.isActiveCapture) {
                     _session.update {
                         it.copy(
                             decibels = telemetry.decibels,
@@ -97,12 +105,12 @@ class LiveRecitationRepositoryImpl(
 
         recorderStateJob = scope.launch {
             audioRecorder.state.collect { recState ->
-                if (_session.value.mode != AnalysisMode.FIREBASE_AI_LOGIC) return@collect
                 when (recState) {
                     is StreamingRecorderState.Error -> {
                         _session.update {
                             it.copy(
                                 sessionState = RecitationSessionState.Error(recState.messageTr),
+                                lastErrorMessageTr = recState.messageTr,
                                 connectionStatusTr = "Mikrofon Hatası"
                             )
                         }
@@ -116,13 +124,16 @@ class LiveRecitationRepositoryImpl(
                         }
                     }
                     StreamingRecorderState.Recording -> {
-                        if (_session.value.sessionState !is RecitationSessionState.AnalyzingSegment) {
-                            _session.update {
-                                it.copy(
-                                    sessionState = RecitationSessionState.Listening,
-                                    connectionStatusTr = "Bağlı • Gerçek Ses Dinleniyor"
-                                )
-                            }
+                        _session.update { snap ->
+                            if (snap.sessionState == RecitationSessionState.AnalyzingSegment) snap
+                            else snap.copy(
+                                sessionState = RecitationSessionState.Listening,
+                                connectionStatusTr = if (snap.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
+                                    "Dinliyor • Bitince 'Kontrol Et'e basın"
+                                } else {
+                                    "Dinliyor • Akıllı Duraklama (VAD) Aktif"
+                                }
+                            )
                         }
                     }
                     StreamingRecorderState.Idle -> Unit
@@ -132,30 +143,68 @@ class LiveRecitationRepositoryImpl(
 
         segmentCollectorJob = scope.launch {
             audioRecorder.segments.collect { segment ->
-                if (_session.value.mode == AnalysisMode.FIREBASE_AI_LOGIC) {
+                _session.update { it.copy(pendingQueueCount = it.pendingQueueCount + 1) }
+                analysisQueue.trySend(segment)
+            }
+        }
+    }
+
+    private fun startSequentialAnalysisWorker() {
+        analysisWorkerJob = scope.launch {
+            for (segment in analysisQueue) {
+                try {
                     processRealAudioSegment(segment)
+                } catch (e: CancellationException) {
+                    throw e
+                } finally {
+                    _session.update {
+                        it.copy(pendingQueueCount = (it.pendingQueueCount - 1).coerceAtLeast(0))
+                    }
                 }
             }
         }
     }
 
-    override suspend fun loadAlFatihaRange(startAyah: Int, endAyah: Int) {
+    override suspend fun refreshAvailableSurahs() {
+        _session.update { it.copy(isLoadingSurahs = true) }
+        quranRepository.refreshSurahs(force = false)
+        _session.update { it.copy(isLoadingSurahs = false) }
+    }
+
+    override suspend fun loadSurahRange(
+        surahNumber: Int,
+        startAyah: Int,
+        endAyah: Int?
+    ) {
+        val safeSurah = surahNumber.coerceIn(1, 114)
         _session.update { it.copy(isLoadingAyahs = true, dataErrorTr = null) }
 
-        var ayahs = quranRepository.observeAyahs(1).first()
-        if (ayahs.size < 7) {
-            when (val importResult = quranRepository.importBundledTestDataset()) {
+        var ayahs = quranRepository.observeAyahs(safeSurah).first()
+        if (ayahs.isEmpty()) {
+            when (val remoteResult = quranRepository.loadSurahAyahs(safeSurah, forceRefresh = false)) {
                 is DataResult.Success -> {
-                    ayahs = quranRepository.observeAyahs(1).first()
+                    ayahs = remoteResult.data
                 }
                 is DataResult.Error -> {
-                    _session.update {
-                        it.copy(
-                            isLoadingAyahs = false,
-                            dataErrorTr = importResult.messageTr
-                        )
+                    // For Surah 1 offline fallback, import bundled verified Fatiha dataset
+                    if (safeSurah == 1) {
+                        when (val bundled = quranRepository.importBundledTestDataset()) {
+                            is DataResult.Success -> {
+                                ayahs = quranRepository.observeAyahs(1).first()
+                            }
+                            is DataResult.Error -> {
+                                _session.update {
+                                    it.copy(isLoadingAyahs = false, dataErrorTr = bundled.messageTr)
+                                }
+                                return
+                            }
+                        }
+                    } else {
+                        _session.update {
+                            it.copy(isLoadingAyahs = false, dataErrorTr = remoteResult.messageTr)
+                        }
+                        return
                     }
-                    return
                 }
             }
         }
@@ -164,21 +213,28 @@ class LiveRecitationRepositoryImpl(
             _session.update {
                 it.copy(
                     isLoadingAyahs = false,
-                    dataErrorTr = "Fâtiha Suresi doğrulanmış veri seti yüklenemedi."
+                    dataErrorTr = "$safeSurah. sure ayetleri yüklenemedi."
                 )
             }
             return
         }
 
-        val safeStart = startAyah.coerceIn(1, ayahs.last().numberInSurah)
-        val safeEnd = endAyah.coerceIn(safeStart, ayahs.last().numberInSurah)
+        val surahNameTr = _session.value.availableSurahs
+            .firstOrNull { it.number == safeSurah }
+            ?.nameTurkish
+            ?: com.example.data.local.TurkishSurahMetadata.turkishName(safeSurah, "Sure $safeSurah")
+
+        val maxAyah = ayahs.last().numberInSurah
+        val safeStart = startAyah.coerceIn(1, maxAyah)
+        val requestedEnd = endAyah ?: maxAyah
+        val safeEnd = requestedEnd.coerceIn(safeStart, maxAyah)
         val filtered = ayahs.filter { it.numberInSurah in safeStart..safeEnd }
         val aligned = buildAlignedWords(filtered)
 
         _session.update {
             it.copy(
-                surahNumber = 1,
-                surahNameTr = "Fâtiha",
+                surahNumber = safeSurah,
+                surahNameTr = surahNameTr,
                 startAyah = safeStart,
                 endAyah = safeEnd,
                 allAvailableAyahs = ayahs,
@@ -190,6 +246,12 @@ class LiveRecitationRepositoryImpl(
                 dataErrorTr = null,
                 findings = emptyList(),
                 processedSegmentCount = 0,
+                lastHeardTranscriptArabic = null,
+                lastScorePercent = null,
+                lastResultSummaryTr = null,
+                lastResultWasClear = false,
+                lastFailedSegment = null,
+                lastErrorMessageTr = null,
                 teacherStreamText = "",
                 isRepeatingPassage = false,
                 repeatingAyahNumber = null
@@ -218,30 +280,14 @@ class LiveRecitationRepositoryImpl(
         return list
     }
 
-    override fun setAnalysisMode(mode: AnalysisMode) {
-        if (_session.value.mode == mode) return
+    override fun setCaptureMode(mode: RecitationCaptureMode) {
+        if (_session.value.captureMode == mode) return
         stopSession(logPracticeIfEligible = false)
         _session.update {
-            val resetWords = it.alignedWords.mapIndexed { idx, w ->
-                w.copy(status = if (idx == 0) WordAlignmentStatus.ACTIVE else WordAlignmentStatus.PENDING)
-            }
             it.copy(
-                mode = mode,
+                captureMode = mode,
                 sessionState = RecitationSessionState.Idle,
-                alignedWords = resetWords,
-                currentAyahIndex = 0,
-                currentWordGlobalIndex = if (resetWords.isNotEmpty()) 0 else -1,
-                elapsedSeconds = 0,
-                decibels = 0f,
-                telemetryLevels = List(28) { 0.06f },
-                processedSegmentCount = 0,
-                findings = emptyList(),
-                teacherStreamText = "",
-                isTeacherResponding = false,
-                connectionStatusTr = when (mode) {
-                    AnalysisMode.FIREBASE_AI_LOGIC -> "Hazır • Firebase AI Logic"
-                    AnalysisMode.UI_TEST_MOCK -> "Hazır • UI Test / Demo (Simülasyon)"
-                }
+                connectionStatusTr = "Hazır • ${mode.shortLabelTr}"
             )
         }
     }
@@ -251,58 +297,65 @@ class LiveRecitationRepositoryImpl(
         if (snap.selectedAyahs.isEmpty()) {
             _session.update {
                 it.copy(
-                    sessionState = RecitationSessionState.Error("Önce çalışılacak ayet aralığı yüklenmelidir."),
+                    sessionState = RecitationSessionState.Error("Önce çalışılacak sure ve ayet aralığı yüklenmelidir."),
                     connectionStatusTr = "Ayet Verisi Eksik"
                 )
             }
             return
         }
 
-        // Reset word alignment for a fresh pass
-        val resetWords = snap.alignedWords.mapIndexed { idx, w ->
-            w.copy(status = if (idx == 0) WordAlignmentStatus.ACTIVE else WordAlignmentStatus.PENDING)
+        val activeAyahNumber = snap.currentAyah?.numberInSurah ?: snap.startAyah
+        val updatedWords = if (snap.captureMode == RecitationCaptureMode.AYAH_BY_AYAH || snap.isRepeatingPassage) {
+            WordAssessmentMerger.resetAyahWords(snap.alignedWords, activeAyahNumber)
+        } else {
+            snap.alignedWords.mapIndexed { idx, w ->
+                w.copy(
+                    status = if (idx == 0) WordAlignmentStatus.ACTIVE else WordAlignmentStatus.PENDING,
+                    heardWordArabic = null
+                )
+            }
         }
+
         _session.update {
             it.copy(
                 sessionState = RecitationSessionState.Connecting,
-                alignedWords = resetWords,
-                currentAyahIndex = if (it.isRepeatingPassage) it.currentAyahIndex else 0,
-                currentWordGlobalIndex = if (resetWords.isNotEmpty()) 0 else -1,
+                alignedWords = updatedWords,
                 elapsedSeconds = 0,
-                processedSegmentCount = 0,
-                findings = if (it.isRepeatingPassage) it.findings else emptyList(),
+                lastErrorMessageTr = null,
+                lastFailedSegment = null,
+                lastHeardTranscriptArabic = null,
+                lastScorePercent = null,
+                lastResultSummaryTr = null,
+                lastResultWasClear = false,
                 teacherStreamText = "",
-                connectionStatusTr = when (it.mode) {
-                    AnalysisMode.FIREBASE_AI_LOGIC -> "Bağlanıyor • Mikrofon hazırlanıyor..."
-                    AnalysisMode.UI_TEST_MOCK -> "UI Test / Demo başlatılıyor..."
-                }
+                connectionStatusTr = "Bağlanıyor • Mikrofon hazırlanıyor..."
             )
         }
 
-        when (snap.mode) {
-            AnalysisMode.FIREBASE_AI_LOGIC -> {
-                val started = audioRecorder.start()
-                if (!started) {
-                    val err = (audioRecorder.state.value as? StreamingRecorderState.Error)?.messageTr
-                        ?: "Mikrofon başlatılamadı."
-                    _session.update {
-                        it.copy(
-                            sessionState = RecitationSessionState.Error(err),
-                            connectionStatusTr = "Mikrofon Hatası"
-                        )
-                    }
-                } else {
-                    _session.update {
-                        it.copy(
-                            sessionState = RecitationSessionState.Listening,
-                            connectionStatusTr = "Bağlı • Gerçek Ses Dinleniyor"
-                        )
-                    }
-                }
+        val started = audioRecorder.start(
+            mode = snap.captureMode,
+            targetAyahNumber = activeAyahNumber
+        )
+        if (!started) {
+            val err = (audioRecorder.state.value as? StreamingRecorderState.Error)?.messageTr
+                ?: "Mikrofon başlatılamadı."
+            _session.update {
+                it.copy(
+                    sessionState = RecitationSessionState.Error(err),
+                    lastErrorMessageTr = err,
+                    connectionStatusTr = "Mikrofon Hatası"
+                )
             }
-
-            AnalysisMode.UI_TEST_MOCK -> {
-                startMockSimulationLoop()
+        } else {
+            _session.update {
+                it.copy(
+                    sessionState = RecitationSessionState.Listening,
+                    connectionStatusTr = if (it.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
+                        "Dinliyor • Ayeti okuyup 'Kontrol Et'e basın"
+                    } else {
+                        "Dinliyor • Akıllı Duraklama (VAD) Aktif"
+                    }
+                )
             }
         }
     }
@@ -310,53 +363,61 @@ class LiveRecitationRepositoryImpl(
     override fun pauseSession() {
         val snap = _session.value
         if (!snap.sessionState.isActiveCapture) return
-
-        when (snap.mode) {
-            AnalysisMode.FIREBASE_AI_LOGIC -> audioRecorder.pause()
-            AnalysisMode.UI_TEST_MOCK -> isMockPaused = true
-        }
+        audioRecorder.pause()
         _session.update {
             it.copy(
                 sessionState = RecitationSessionState.Paused,
-                connectionStatusTr = when (it.mode) {
-                    AnalysisMode.FIREBASE_AI_LOGIC -> "Duraklatıldı • Mikrofon Kapalı"
-                    AnalysisMode.UI_TEST_MOCK -> "Duraklatıldı • UI Test Modu"
-                }
+                connectionStatusTr = "Duraklatıldı • Mikrofon Kapalı"
             )
         }
     }
 
     override fun resumeSession() {
-        val snap = _session.value
-        if (snap.sessionState != RecitationSessionState.Paused) return
-
-        when (snap.mode) {
-            AnalysisMode.FIREBASE_AI_LOGIC -> audioRecorder.resume()
-            AnalysisMode.UI_TEST_MOCK -> isMockPaused = false
-        }
+        if (_session.value.sessionState != RecitationSessionState.Paused) return
+        audioRecorder.resume()
         _session.update {
             it.copy(
                 sessionState = RecitationSessionState.Listening,
-                connectionStatusTr = when (it.mode) {
-                    AnalysisMode.FIREBASE_AI_LOGIC -> "Bağlı • Gerçek Ses Dinleniyor"
-                    AnalysisMode.UI_TEST_MOCK -> "UI Test / Demo • Simülasyon Çalışıyor"
-                }
+                connectionStatusTr = "Bağlı • Gerçek Ses Dinleniyor"
             )
         }
     }
 
+    override fun submitAyahRecording() {
+        val snap = _session.value
+        val activeAyahNum = snap.currentAyah?.numberInSurah ?: snap.startAyah
+        _session.update {
+            it.copy(
+                sessionState = RecitationSessionState.AnalyzingSegment,
+                decibels = 0f,
+                telemetryLevels = List(28) { 0.06f },
+                connectionStatusTr = "$activeAyahNum. ayet Firebase AI ile inceleniyor..."
+            )
+        }
+        scope.launch {
+            audioRecorder.finishAndEmit(targetAyahNumber = activeAyahNum)
+        }
+    }
+
+    override fun retryLastFailedSegment() {
+        val failed = _session.value.lastFailedSegment ?: return
+        _session.update {
+            it.copy(
+                lastFailedSegment = null,
+                lastErrorMessageTr = null,
+                pendingQueueCount = it.pendingQueueCount + 1,
+                sessionState = RecitationSessionState.AnalyzingSegment,
+                connectionStatusTr = "Kayıt yeniden analiz ediliyor..."
+            )
+        }
+        analysisQueue.trySend(failed)
+    }
+
     override fun stopSession(logPracticeIfEligible: Boolean) {
-        val elapsed = _session.value.elapsedSeconds
-        val mode = _session.value.mode
         val stateSnapshot = _session.value
+        val elapsed = stateSnapshot.elapsedSeconds
 
-        mockLoopJob?.cancel()
-        mockLoopJob = null
-        isMockPaused = false
-        segmentAnalysisJob?.cancel()
-        segmentAnalysisJob = null
-
-        audioRecorder.stop()
+        audioRecorder.stop(emitTail = false)
 
         _session.update {
             it.copy(
@@ -368,14 +429,11 @@ class LiveRecitationRepositoryImpl(
                 decibels = 0f,
                 telemetryLevels = List(28) { 0.06f },
                 isTeacherResponding = false,
-                connectionStatusTr = when (it.mode) {
-                    AnalysisMode.FIREBASE_AI_LOGIC -> "Oturum Durduruldu • Mikrofon Kapalı"
-                    AnalysisMode.UI_TEST_MOCK -> "UI Test Simülasyonu Durduruldu"
-                }
+                connectionStatusTr = "Oturum Durduruldu • Mikrofon Kapalı"
             )
         }
 
-        if (logPracticeIfEligible && mode == AnalysisMode.FIREBASE_AI_LOGIC && elapsed >= 5) {
+        if (logPracticeIfEligible && elapsed >= 5) {
             val mins = ((elapsed + 59) / 60).coerceAtLeast(1)
             scope.launch {
                 learningProgressRepository.logPracticeSession(
@@ -391,6 +449,7 @@ class LiveRecitationRepositoryImpl(
     }
 
     override fun selectAyahInRange(ayahNumber: Int) {
+        audioRecorder.updateTargetAyah(ayahNumber)
         _session.update { snap ->
             val idx = snap.selectedAyahs.indexOfFirst { it.numberInSurah == ayahNumber }
             if (idx < 0) return@update snap
@@ -405,20 +464,15 @@ class LiveRecitationRepositoryImpl(
     override fun startRepeatAyah(ayahNumber: Int) {
         selectAyahInRange(ayahNumber)
         _session.update { snap ->
-            val updatedWords = snap.alignedWords.map { word ->
-                if (word.ayahNumber == ayahNumber) {
-                    word.copy(
-                        status = if (word.wordIndexInAyah == 1) WordAlignmentStatus.ACTIVE
-                        else WordAlignmentStatus.PENDING
-                    )
-                } else {
-                    word
-                }
-            }
+            val updatedWords = WordAssessmentMerger.resetAyahWords(snap.alignedWords, ayahNumber)
             snap.copy(
                 alignedWords = updatedWords,
                 isRepeatingPassage = true,
-                repeatingAyahNumber = ayahNumber
+                repeatingAyahNumber = ayahNumber,
+                lastHeardTranscriptArabic = null,
+                lastScorePercent = null,
+                lastResultSummaryTr = null,
+                lastResultWasClear = false
             )
         }
     }
@@ -431,26 +485,20 @@ class LiveRecitationRepositoryImpl(
         val snap = _session.value
         guidanceJob?.cancel()
 
-        val activeEngine = if (snap.mode == AnalysisMode.FIREBASE_AI_LOGIC) {
-            realTeacherEngine
-        } else {
-            mockTeacherEngine
-        }
-
         if (!questionTr.isNullOrBlank()) {
             val learnerMsg = TeacherChatMessage(
                 id = "u_${UUID.randomUUID().toString().take(6)}",
                 role = TeacherMessageRole.LEARNER,
                 textTr = questionTr,
                 timestampSeconds = snap.elapsedSeconds,
-                isMockData = snap.mode == AnalysisMode.UI_TEST_MOCK
+                isMockData = false
             )
-            _session.update { it.copy(teacherMessages = it.teacherMessages + learnerMsg) }
+            _session.update { it.copy(teacherMessages = (it.teacherMessages + learnerMsg).takeLast(16)) }
         }
 
         guidanceJob = scope.launch {
             try {
-                activeEngine.generateGuidance(
+                realTeacherEngine.generateGuidance(
                     TeacherGuidanceRequest(
                         surahNameTr = snap.surahNameTr,
                         activeAyah = snap.currentAyah,
@@ -479,13 +527,14 @@ class LiveRecitationRepositoryImpl(
                                 role = TeacherMessageRole.TEACHER,
                                 textTr = event.fullTextTr,
                                 timestampSeconds = _session.value.elapsedSeconds,
-                                isMockData = activeEngine.isMockEngine
+                                isMockData = false
                             )
                             _session.update {
                                 it.copy(
                                     isTeacherResponding = false,
                                     teacherStreamText = event.fullTextTr,
-                                    teacherMessages = (it.teacherMessages + teacherMsg).takeLast(12)
+                                    analyzedByModelName = event.modelNameUsed ?: it.analyzedByModelName,
+                                    teacherMessages = (it.teacherMessages + teacherMsg).takeLast(16)
                                 )
                             }
                         }
@@ -493,6 +542,7 @@ class LiveRecitationRepositoryImpl(
                             _session.update {
                                 it.copy(
                                     isTeacherResponding = false,
+                                    lastErrorMessageTr = event.messageTr,
                                     connectionStatusTr = "Bağlantı / AI Hatası",
                                     sessionState = if (it.sessionState.isActiveCapture) {
                                         it.sessionState
@@ -505,7 +555,7 @@ class LiveRecitationRepositoryImpl(
                                         textTr = event.messageTr,
                                         timestampSeconds = it.elapsedSeconds,
                                         isMockData = false
-                                    )).takeLast(12)
+                                    )).takeLast(16)
                                 )
                             }
                         }
@@ -527,13 +577,11 @@ class LiveRecitationRepositoryImpl(
             if (snap.sessionState is RecitationSessionState.Error) {
                 snap.copy(
                     sessionState = RecitationSessionState.Idle,
-                    connectionStatusTr = when (snap.mode) {
-                        AnalysisMode.FIREBASE_AI_LOGIC -> "Hazır • Firebase AI Logic"
-                        AnalysisMode.UI_TEST_MOCK -> "Hazır • UI Test / Demo (Simülasyon)"
-                    }
+                    lastErrorMessageTr = null,
+                    connectionStatusTr = "Hazır • Firebase AI Logic"
                 )
             } else {
-                snap.copy(dataErrorTr = null)
+                snap.copy(dataErrorTr = null, lastErrorMessageTr = null)
             }
         }
     }
@@ -542,245 +590,162 @@ class LiveRecitationRepositoryImpl(
         stopSession(logPracticeIfEligible = false)
         telemetryJob?.cancel()
         segmentCollectorJob?.cancel()
+        analysisWorkerJob?.cancel()
         recorderStateJob?.cancel()
+        surahsObserverJob?.cancel()
+        cachedSurahsObserverJob?.cancel()
         guidanceJob?.cancel()
+        analysisQueue.close()
     }
 
-    private fun processRealAudioSegment(segment: AudioSegment) {
+    private suspend fun processRealAudioSegment(segment: AudioSegment) {
         val snap = _session.value
-        val activeAyah = snap.currentAyah ?: snap.selectedAyahs.firstOrNull() ?: return
+        val targetAyahNum = segment.targetAyahNumber ?: snap.currentAyah?.numberInSurah ?: snap.startAyah
+        val activeAyah = snap.selectedAyahs.firstOrNull { it.numberInSurah == targetAyahNum }
+            ?: snap.currentAyah
+            ?: snap.selectedAyahs.firstOrNull()
+            ?: return
 
-        segmentAnalysisJob?.cancel()
-        segmentAnalysisJob = scope.launch {
+        if (segment.isLikelyNoise && snap.captureMode == RecitationCaptureMode.CONTINUOUS_VAD) {
+            val noiseFinding = RecitationFinding(
+                id = "noise_${segment.segmentIndex}_${UUID.randomUUID().toString().take(5)}",
+                timestampSeconds = segment.startOffsetSeconds,
+                surahNumber = activeAyah.surahNumber,
+                ayahNumber = activeAyah.numberInSurah,
+                category = FindingCategory.BACKGROUND_NOISE,
+                confidenceLabelTr = "Ortam Algılama",
+                titleTr = "Düşük Ses / Arka Plan Gürültüsü",
+                explanationTr = "Bu bölümde okuma sesi yeterince net algılanamadı.",
+                correctionTipTr = "Mikrofona biraz daha yaklaşıp sessiz bir ortamda bu bölümü tekrar okuyabilirsiniz.",
+                sourceLabelTr = "Ses Seviyesi Kontrolü",
+                isMockData = false
+            )
             _session.update {
                 it.copy(
-                    sessionState = RecitationSessionState.AnalyzingSegment,
-                    connectionStatusTr = "Bölüm #${segment.segmentIndex + 1} analiz ediliyor..."
+                    processedSegmentCount = it.processedSegmentCount + 1,
+                    findings = (listOf(noiseFinding) + it.findings).take(40),
+                    connectionStatusTr = "Bağlı • Düşük ses / gürültü algılandı"
                 )
             }
-
-            // 1. Modular specialized engines (honestly mark unvalidated models as incomplete/noise)
-            val speechOut = realSpeechEngine.recognizeSegment(segment, snap.selectedAyahs)
-            val alignOut = realAlignmentEngine.alignRecognizedWords(
-                recognizedWordsArabic = speechOut.recognizedWordsArabic,
-                currentWords = snap.alignedWords,
-                timestampSeconds = segment.startOffsetSeconds
-            )
-            val phoneticOut = realPhoneticEngine.analyzePhonetics(segment, activeAyah, alignOut.updatedWords)
-            val tajweedOut = realTajweedEngine.assessTajweed(segment, activeAyah, alignOut.updatedWords)
-
-            val specializedFindings = alignOut.findings + phoneticOut.findings + tajweedOut.findings
-
-            // If segment is pure silence/noise, report honestly without burning an AI call
-            if (segment.isLikelyNoise) {
-                _session.update {
-                    it.copy(
-                        processedSegmentCount = it.processedSegmentCount + 1,
-                        findings = (specializedFindings + it.findings).take(30),
-                        sessionState = if (it.sessionState == RecitationSessionState.Paused) {
-                            RecitationSessionState.Paused
-                        } else {
-                            RecitationSessionState.Listening
-                        },
-                        connectionStatusTr = "Bağlı • Düşük ses / gürültü algılandı"
-                    )
-                }
-                return@launch
-            }
-
-            // 2. Real Firebase AI Logic multimodal WAV audio review
-            try {
-                realTeacherEngine.reviewAudioSegment(
-                    TeacherSegmentAnalysisRequest(
-                        segment = segment,
-                        surahNameTr = snap.surahNameTr,
-                        expectedAyahs = snap.selectedAyahs,
-                        activeAyah = activeAyah,
-                        specializedFindings = specializedFindings,
-                        isRepeatingPassage = snap.isRepeatingPassage
-                    )
-                ).collect { event ->
-                    when (event) {
-                        TeacherStreamEvent.Started -> {
-                            _session.update { it.copy(isTeacherResponding = true) }
-                        }
-                        is TeacherStreamEvent.Chunk -> {
-                            _session.update {
-                                it.copy(teacherStreamText = event.accumulatedTextTr)
-                            }
-                        }
-                        is TeacherStreamEvent.Completed -> {
-                            val combined = event.findings + specializedFindings
-                            val teacherMsg = TeacherChatMessage(
-                                id = "seg_${segment.segmentIndex}_${UUID.randomUUID().toString().take(5)}",
-                                role = TeacherMessageRole.TEACHER,
-                                textTr = event.fullTextTr,
-                                timestampSeconds = segment.startOffsetSeconds,
-                                isMockData = false
-                            )
-                            _session.update { current ->
-                                current.copy(
-                                    processedSegmentCount = current.processedSegmentCount + 1,
-                                    alignedWords = alignOut.updatedWords,
-                                    findings = (combined + current.findings).take(30),
-                                    teacherStreamText = event.fullTextTr,
-                                    teacherMessages = (current.teacherMessages + teacherMsg).takeLast(12),
-                                    isTeacherResponding = false,
-                                    sessionState = when (current.sessionState) {
-                                        RecitationSessionState.Paused -> RecitationSessionState.Paused
-                                        RecitationSessionState.Idle,
-                                        RecitationSessionState.Completed -> current.sessionState
-                                        else -> RecitationSessionState.Listening
-                                    },
-                                    connectionStatusTr = "Bağlı • Gerçek Ses Dinleniyor"
-                                )
-                            }
-                        }
-                        is TeacherStreamEvent.Error -> {
-                            _session.update { current ->
-                                current.copy(
-                                    processedSegmentCount = current.processedSegmentCount + 1,
-                                    findings = (specializedFindings + current.findings).take(30),
-                                    isTeacherResponding = false,
-                                    sessionState = if (current.sessionState.isActiveCapture) {
-                                        RecitationSessionState.Listening
-                                    } else {
-                                        RecitationSessionState.Error(event.messageTr)
-                                    },
-                                    connectionStatusTr = "AI Analiz Uyarısı",
-                                    teacherMessages = (current.teacherMessages + TeacherChatMessage(
-                                        id = "serr_${UUID.randomUUID().toString().take(5)}",
-                                        role = TeacherMessageRole.SYSTEM,
-                                        textTr = event.messageTr,
-                                        timestampSeconds = segment.startOffsetSeconds,
-                                        isMockData = false
-                                    )).takeLast(12)
-                                )
-                            }
-                        }
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            }
+            return
         }
-    }
-
-    private fun startMockSimulationLoop() {
-        mockLoopJob?.cancel()
-        isMockPaused = false
-        mockElapsedSeconds = 0
-        mockSegmentIdx = 0
 
         _session.update {
             it.copy(
-                sessionState = RecitationSessionState.Listening,
-                connectionStatusTr = "UI Test / Demo • Simülasyon Çalışıyor"
+                sessionState = RecitationSessionState.AnalyzingSegment,
+                connectionStatusTr = "${activeAyah.numberInSurah}. ayet yapay zekâ ile analiz ediliyor..."
             )
         }
 
-        mockLoopJob = scope.launch {
-            var tick = 0
-            while (isActive) {
-                delay(200L)
-                if (isMockPaused) continue
-
-                tick++
-                val levels = List(28) { idx ->
-                    val phase = (tick * 0.45) + (idx * 0.38)
-                    (0.22f + 0.58f * ((sin(phase) + 1.0) / 2.0).toFloat()).coerceIn(0.08f, 0.95f)
-                }
-                if (tick % 5 == 0) mockElapsedSeconds++
-
-                _session.update {
-                    it.copy(
-                        telemetryLevels = levels,
-                        decibels = 52f + (sin(tick * 0.5) * 10.0).toFloat(),
-                        elapsedSeconds = mockElapsedSeconds
-                    )
-                }
-
-                // Emit one clearly-marked UI TEST mock segment every 3.0 seconds
-                if (tick % 15 == 0) {
-                    val current = _session.value
-                    val fakeSegment = AudioSegment(
-                        segmentIndex = mockSegmentIdx++,
-                        pcm16kMonoBytes = ByteArray(0),
-                        wavBytes = ByteArray(0),
-                        durationMs = 3_000L,
-                        startOffsetSeconds = mockElapsedSeconds,
-                        rmsDecibels = 55f,
-                        isLikelyNoise = false
-                    )
-                    val speechOut = mockSpeechEngine.recognizeSegment(fakeSegment, current.selectedAyahs)
-                    val alignOut = mockAlignmentEngine.alignRecognizedWords(
-                        recognizedWordsArabic = speechOut.recognizedWordsArabic,
-                        currentWords = current.alignedWords,
-                        timestampSeconds = mockElapsedSeconds
-                    )
-                    val targetAyahIdx = alignOut.currentAyahNumber?.let { num ->
-                        current.selectedAyahs.indexOfFirst { it.numberInSurah == num }.takeIf { it >= 0 }
-                    } ?: current.currentAyahIndex
-
-                    mockTeacherEngine.reviewAudioSegment(
-                        TeacherSegmentAnalysisRequest(
-                            segment = fakeSegment,
-                            surahNameTr = current.surahNameTr,
-                            expectedAyahs = current.selectedAyahs,
-                            activeAyah = current.selectedAyahs.getOrNull(targetAyahIdx),
-                            specializedFindings = emptyList(),
-                            isRepeatingPassage = current.isRepeatingPassage
-                        )
-                    ).collect { event ->
-                        when (event) {
-                            TeacherStreamEvent.Started -> Unit
-                            is TeacherStreamEvent.Chunk -> {
-                                _session.update {
-                                    it.copy(teacherStreamText = event.accumulatedTextTr)
-                                }
-                            }
-                            is TeacherStreamEvent.Completed -> {
-                                val msg = TeacherChatMessage(
-                                    id = "m_${fakeSegment.segmentIndex}_${UUID.randomUUID().toString().take(4)}",
-                                    role = TeacherMessageRole.TEACHER,
-                                    textTr = event.fullTextTr,
-                                    timestampSeconds = mockElapsedSeconds,
-                                    isMockData = true
-                                )
-                                _session.update { snap ->
-                                    snap.copy(
-                                        alignedWords = alignOut.updatedWords,
-                                        currentAyahIndex = targetAyahIdx,
-                                        currentWordGlobalIndex = alignOut.currentWordGlobalIndex,
-                                        processedSegmentCount = snap.processedSegmentCount + 1,
-                                        findings = (event.findings + snap.findings).take(24),
-                                        teacherStreamText = event.fullTextTr,
-                                        teacherMessages = (snap.teacherMessages + msg).takeLast(12)
-                                    )
-                                }
-                            }
-                            is TeacherStreamEvent.Error -> Unit
+        try {
+            realTeacherEngine.reviewAudioSegment(
+                TeacherSegmentAnalysisRequest(
+                    segment = segment,
+                    surahNameTr = snap.surahNameTr,
+                    expectedAyahs = snap.selectedAyahs,
+                    activeAyah = activeAyah,
+                    specializedFindings = emptyList(),
+                    isRepeatingPassage = snap.isRepeatingPassage
+                )
+            ).collect { event ->
+                when (event) {
+                    TeacherStreamEvent.Started -> {
+                        _session.update { it.copy(isTeacherResponding = true) }
+                    }
+                    is TeacherStreamEvent.Chunk -> {
+                        _session.update {
+                            it.copy(teacherStreamText = event.accumulatedTextTr)
                         }
                     }
+                    is TeacherStreamEvent.Completed -> {
+                        val teacherMsg = TeacherChatMessage(
+                            id = "seg_${segment.segmentIndex}_${UUID.randomUUID().toString().take(5)}",
+                            role = TeacherMessageRole.TEACHER,
+                            textTr = event.fullTextTr,
+                            timestampSeconds = segment.startOffsetSeconds,
+                            isMockData = false
+                        )
+                        _session.update { current ->
+                            val updatedWords = WordAssessmentMerger.applyToAyah(
+                                currentWords = current.alignedWords,
+                                targetAyahNumber = activeAyah.numberInSurah,
+                                assessments = event.wordAssessments
+                            )
+                            val newFindings = if (event.isRecitationClear && event.findings.isEmpty()) {
+                                listOf(
+                                    RecitationFinding(
+                                        id = "ok_${segment.segmentIndex}_${UUID.randomUUID().toString().take(5)}",
+                                        timestampSeconds = segment.startOffsetSeconds,
+                                        surahNumber = activeAyah.surahNumber,
+                                        ayahNumber = activeAyah.numberInSurah,
+                                        category = FindingCategory.CORRECT_RECITATION,
+                                        confidenceLabelTr = "AI Değerlendirmesi",
+                                        titleTr = "${activeAyah.numberInSurah}. Ayet Temiz Okundu",
+                                        explanationTr = event.fullTextTr,
+                                        correctionTipTr = "Tebrikler! Bir sonraki ayete geçebilir veya akıcılık için tekrar okuyabilirsiniz.",
+                                        sourceLabelTr = "Firebase AI Logic (${event.modelNameUsed ?: "Gemini"})",
+                                        isMockData = false
+                                    )
+                                )
+                            } else {
+                                event.findings
+                            }
 
-                    // Stop simulation gracefully once all mock words are traversed
-                    val allDone = _session.value.alignedWords.isNotEmpty() &&
-                        _session.value.alignedWords.none {
-                            it.status == WordAlignmentStatus.PENDING || it.status == WordAlignmentStatus.ACTIVE
-                        }
-                    if (allDone) {
-                        _session.update {
-                            it.copy(
-                                sessionState = RecitationSessionState.Completed,
-                                decibels = 0f,
-                                telemetryLevels = List(28) { 0.06f },
-                                connectionStatusTr = "UI Test Simülasyonu Tamamlandı"
+                            val stillRecording = audioRecorder.state.value == StreamingRecorderState.Recording
+                            current.copy(
+                                processedSegmentCount = current.processedSegmentCount + 1,
+                                alignedWords = updatedWords,
+                                findings = (newFindings + current.findings).take(40),
+                                lastHeardTranscriptArabic = event.heardTranscriptArabic,
+                                lastScorePercent = event.scorePercent,
+                                lastResultSummaryTr = event.fullTextTr,
+                                lastResultWasClear = event.isRecitationClear,
+                                analyzedByModelName = event.modelNameUsed ?: current.analyzedByModelName,
+                                lastFailedSegment = null,
+                                lastErrorMessageTr = null,
+                                teacherStreamText = event.fullTextTr,
+                                teacherMessages = (current.teacherMessages + teacherMsg).takeLast(16),
+                                isTeacherResponding = false,
+                                sessionState = when {
+                                    stillRecording -> RecitationSessionState.Listening
+                                    current.sessionState == RecitationSessionState.Paused -> RecitationSessionState.Paused
+                                    else -> RecitationSessionState.Completed
+                                },
+                                connectionStatusTr = if (stillRecording) {
+                                    "Bağlı • Gerçek Ses Dinleniyor"
+                                } else {
+                                    "Analiz Tamamlandı (${activeAyah.numberInSurah}. ayet)"
+                                }
                             )
                         }
-                        break
+                    }
+                    is TeacherStreamEvent.Error -> {
+                        val stillRecording = audioRecorder.state.value == StreamingRecorderState.Recording
+                        _session.update { current ->
+                            current.copy(
+                                lastFailedSegment = segment,
+                                lastErrorMessageTr = event.messageTr,
+                                isTeacherResponding = false,
+                                sessionState = if (stillRecording) {
+                                    RecitationSessionState.Listening
+                                } else {
+                                    RecitationSessionState.Error(event.messageTr)
+                                },
+                                connectionStatusTr = "Analiz Başarısız • Yeniden Denenebilir",
+                                teacherMessages = (current.teacherMessages + TeacherChatMessage(
+                                    id = "serr_${UUID.randomUUID().toString().take(5)}",
+                                    role = TeacherMessageRole.SYSTEM,
+                                    textTr = event.messageTr,
+                                    timestampSeconds = segment.startOffsetSeconds,
+                                    isMockData = false
+                                )).takeLast(16)
+                            )
+                        }
                     }
                 }
             }
+        } catch (e: CancellationException) {
+            throw e
         }
     }
 }

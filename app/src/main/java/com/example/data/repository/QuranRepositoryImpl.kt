@@ -261,6 +261,129 @@ class QuranRepositoryImpl(
         )
     }
 
+    override fun observeCachedSurahNumbers(): Flow<Set<Int>> =
+        quranDao.observeCachedSurahNumbers().map { it.toSet() }
+
+    override suspend fun downloadAllSurahsForOffline(
+        onProgress: (com.example.domain.model.BulkDownloadState) -> Unit
+    ): com.example.domain.model.BulkDownloadState = withContext(Dispatchers.IO) {
+        val total = QuranConstants.TOTAL_SURAHS
+        val existingMeta = try {
+            refreshSurahs(force = false)
+            quranDao.getSurahCount()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            0
+        }
+
+        val alreadyCached = quranDao.getCachedSurahNumbersOnce().toMutableSet()
+        var downloadedCount = 0
+        var skippedCount = 0
+        val failedSurahs = mutableListOf<Int>()
+
+        for (surahNum in 1..total) {
+            kotlinx.coroutines.currentCoroutineContext().let {
+                if (!it[kotlinx.coroutines.Job]!!.isActive) {
+                    return@withContext com.example.domain.model.BulkDownloadState.Cancelled(
+                        completedCount = alreadyCached.size,
+                        totalCount = total
+                    )
+                }
+            }
+
+            val surahName = TurkishSurahMetadata.turkishName(surahNum, "Sure $surahNum")
+            val cachedAyahs = quranDao.getAyahsOnce(surahNum)
+            if (cachedAyahs.isNotEmpty()) {
+                skippedCount++
+                alreadyCached.add(surahNum)
+                onProgress(
+                    com.example.domain.model.BulkDownloadState.Downloading(
+                        completedCount = (downloadedCount + skippedCount).coerceAtMost(total),
+                        totalCount = total,
+                        currentSurahNumber = surahNum,
+                        currentSurahNameTr = surahName,
+                        skippedCount = skippedCount
+                    )
+                )
+                continue
+            }
+
+            onProgress(
+                com.example.domain.model.BulkDownloadState.Downloading(
+                    completedCount = (downloadedCount + skippedCount).coerceAtMost(total),
+                    totalCount = total,
+                    currentSurahNumber = surahNum,
+                    currentSurahNameTr = surahName,
+                    skippedCount = skippedCount
+                )
+            )
+
+            var success = false
+            for (attempt in 1..2) {
+                try {
+                    val result = loadSurahAyahs(surahNum, forceRefresh = true)
+                    if (result is DataResult.Success && result.data.isNotEmpty()) {
+                        downloadedCount++
+                        alreadyCached.add(surahNum)
+                        success = true
+                        break
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Retry once after short delay
+                }
+                if (attempt == 1) {
+                    kotlinx.coroutines.delay(450L)
+                }
+            }
+            if (!success) {
+                failedSurahs.add(surahNum)
+            }
+            // Polite pacing for public Al Quran Cloud API
+            kotlinx.coroutines.delay(120L)
+        }
+
+        val finalSurahCount = quranDao.getCachedSurahNumbersOnce().size
+        val finalAyahCount = quranDao.getAyahCount()
+        val isComplete = existingMeta >= total &&
+            finalSurahCount >= total &&
+            finalAyahCount >= QuranConstants.TOTAL_AYAHS
+
+        if (finalAyahCount > 0) {
+            quranDao.upsertDatasetMetadata(
+                com.example.data.local.entity.DatasetMetadataEntity(
+                    id = 1,
+                    datasetId = if (isComplete) "alquran_cloud_full_114" else "alquran_cloud_partial_$finalSurahCount",
+                    datasetLabelTr = if (isComplete) {
+                        "Tam Kur'an Veritabanı (Diyanet + Osmânî)"
+                    } else {
+                        "Çevrimdışı Önbellek ($finalSurahCount / 114 Sure)"
+                    },
+                    sourceName = "Al Quran Cloud (quran-uthmani + tr.diyanet)",
+                    isTestDataset = !isComplete,
+                    lastImportedAtMillis = System.currentTimeMillis()
+                )
+            )
+        }
+
+        if (downloadedCount == 0 && skippedCount == 0 && failedSurahs.isNotEmpty()) {
+            com.example.domain.model.BulkDownloadState.Error(
+                messageTr = "İnternet bağlantısı kurulamadı. Bağlantınızı kontrol edip tekrar deneyin.",
+                completedCount = finalSurahCount,
+                totalCount = total,
+                failedSurahs = failedSurahs
+            )
+        } else {
+            com.example.domain.model.BulkDownloadState.Completed(
+                downloadedCount = downloadedCount,
+                skippedCount = skippedCount,
+                failedSurahs = failedSurahs
+            )
+        }
+    }
+
     override suspend fun importBundledTestDataset(): DataResult<DatasetImportSummary> =
         datasetImporter.importBundledTestDataset()
 

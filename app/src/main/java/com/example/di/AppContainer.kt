@@ -6,13 +6,6 @@ import com.example.data.engine.AndroidMicrophoneMonitor
 import com.example.data.engine.AndroidReferenceAudioPlayer
 import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.FirebaseAiTeacherConversationEngine
-import com.example.data.engine.MockAiTeacherConversationEngine
-import com.example.data.engine.MockQuranSpeechRecognitionEngine
-import com.example.data.engine.MockWordAlignmentEngine
-import com.example.data.engine.PendingPhoneticAnalysisEngine
-import com.example.data.engine.PendingSpecializedQuranSpeechEngine
-import com.example.data.engine.PendingTajweedAssessmentEngine
-import com.example.data.engine.PendingWordAlignmentEngine
 import com.example.data.engine.PlannedQuranAiTeacher
 import com.example.data.engine.RoomReferenceRecitationProvider
 import com.example.data.importer.JsonQuranDatasetImporter
@@ -139,14 +132,7 @@ class AppContainer(context: Context) {
             learningProgressRepository = learningProgressRepository,
             audioRecorder = streamingAudioRecorder,
             referenceRecitationProvider = referenceRecitationProvider,
-            realSpeechEngine = PendingSpecializedQuranSpeechEngine(),
-            realAlignmentEngine = PendingWordAlignmentEngine(),
-            realPhoneticEngine = PendingPhoneticAnalysisEngine(),
-            realTajweedEngine = PendingTajweedAssessmentEngine(),
-            realTeacherEngine = FirebaseAiTeacherConversationEngine(),
-            mockSpeechEngine = MockQuranSpeechRecognitionEngine(),
-            mockAlignmentEngine = MockWordAlignmentEngine(),
-            mockTeacherEngine = MockAiTeacherConversationEngine()
+            realTeacherEngine = FirebaseAiTeacherConversationEngine()
         )
     }
 }

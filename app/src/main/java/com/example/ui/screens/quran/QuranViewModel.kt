@@ -41,8 +41,10 @@ data class QuranLibraryUiState(
     val searchQuery: String = "",
     val filter: RevelationFilter = RevelationFilter.ALL,
     val surahs: List<Surah> = emptyList(),
+    val cachedSurahNumbers: Set<Int> = emptySet(),
     val bookmarks: List<ReadingBookmark> = emptyList(),
-    val databaseStatus: QuranDatabaseStatus = QuranDatabaseStatus()
+    val databaseStatus: QuranDatabaseStatus = QuranDatabaseStatus(),
+    val bulkDownloadState: com.example.domain.model.BulkDownloadState = com.example.domain.model.BulkDownloadState.Idle
 )
 
 data class AyahInspectionState(
@@ -76,6 +78,10 @@ class QuranViewModel(
     private val _statusMessage = MutableStateFlow<String?>(null)
     private val _searchQuery = MutableStateFlow("")
     private val _filter = MutableStateFlow(RevelationFilter.ALL)
+    private val _bulkDownloadState = MutableStateFlow<com.example.domain.model.BulkDownloadState>(
+        com.example.domain.model.BulkDownloadState.Idle
+    )
+    private var bulkDownloadJob: Job? = null
 
     val preferences: StateFlow<AppPreferences> = settingsRepository.preferences
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
@@ -88,18 +94,21 @@ class QuranViewModel(
     val databaseStatus: StateFlow<QuranDatabaseStatus> = quranRepository.observeDatabaseStatus()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), QuranDatabaseStatus())
 
+    private val _cachedSurahNumbers = quranRepository.observeCachedSurahNumbers()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+
     private val _allSurahsCache = quranRepository.observeSurahs()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val libraryState: StateFlow<QuranLibraryUiState> = combine(
-        quranRepository.observeSurahs(),
+        combine(quranRepository.observeSurahs(), _cachedSurahNumbers) { s, c -> s to c },
         bookmarks,
-        databaseStatus,
+        combine(databaseStatus, _bulkDownloadState) { db, bulk -> db to bulk },
         combine(_searchQuery, _filter) { q, f -> q to f },
         combine(_isLoadingList, _isImporting, _listError, _statusMessage) { l, imp, err, msg ->
             listOf(l, imp, err, msg)
         }
-    ) { allSurahs, savedBookmarks, dbStatus, (query, filter), flags ->
+    ) { (allSurahs, cachedSet), savedBookmarks, (dbStatus, bulkState), (query, filter), flags ->
         val loading = flags[0] as Boolean
         val importing = flags[1] as Boolean
         val err = flags[2] as String?
@@ -126,8 +135,10 @@ class QuranViewModel(
             searchQuery = query,
             filter = filter,
             surahs = filtered,
+            cachedSurahNumbers = cachedSet,
             bookmarks = savedBookmarks,
-            databaseStatus = dbStatus
+            databaseStatus = dbStatus,
+            bulkDownloadState = bulkState
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), QuranLibraryUiState(isLoading = true))
 
@@ -188,6 +199,48 @@ class QuranViewModel(
             }
             _isImporting.value = false
         }
+    }
+
+    fun startBulkDownload() {
+        if (bulkDownloadJob?.isActive == true) return
+        bulkDownloadJob = viewModelScope.launch {
+            _bulkDownloadState.value = com.example.domain.model.BulkDownloadState.Downloading(
+                completedCount = _cachedSurahNumbers.value.size,
+                totalCount = 114,
+                currentSurahNumber = 1,
+                currentSurahNameTr = "Hazırlanıyor..."
+            )
+            try {
+                val finalState = quranRepository.downloadAllSurahsForOffline { progress ->
+                    _bulkDownloadState.value = progress
+                }
+                _bulkDownloadState.value = finalState
+                when (finalState) {
+                    is com.example.domain.model.BulkDownloadState.Completed -> {
+                        val failedInfo = if (finalState.failedSurahs.isNotEmpty()) {
+                            " (${finalState.failedSurahs.size} sure indirilemedi)"
+                        } else ""
+                        _statusMessage.value =
+                            "İndirme tamamlandı: ${finalState.downloadedCount} yeni sure indirildi, ${finalState.skippedCount} sure önbellekteydi$failedInfo."
+                    }
+                    is com.example.domain.model.BulkDownloadState.Error -> {
+                        _statusMessage.value = finalState.messageTr
+                    }
+                    else -> Unit
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                _bulkDownloadState.value = com.example.domain.model.BulkDownloadState.Cancelled(
+                    completedCount = _cachedSurahNumbers.value.size,
+                    totalCount = 114
+                )
+                _statusMessage.value = "İndirme durduruldu. İndirilen sureler çevrimdışı saklandı."
+            }
+        }
+    }
+
+    fun cancelBulkDownload() {
+        bulkDownloadJob?.cancel()
+        bulkDownloadJob = null
     }
 
     fun clearStatusMessage() {

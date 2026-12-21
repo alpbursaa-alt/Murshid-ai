@@ -1,7 +1,7 @@
 package com.example.domain.repository
 
-import com.example.domain.model.AnalysisMode
 import com.example.domain.model.LiveRecitationSessionSnapshot
+import com.example.domain.model.RecitationCaptureMode
 import com.example.domain.model.RecitationFinding
 import com.example.domain.model.RecitationReference
 import kotlinx.coroutines.flow.StateFlow
@@ -9,13 +9,20 @@ import kotlinx.coroutines.flow.StateFlow
 interface LiveRecitationRepository {
     val session: StateFlow<LiveRecitationSessionSnapshot>
 
-    suspend fun loadAlFatihaRange(startAyah: Int = 1, endAyah: Int = 7)
-    fun setAnalysisMode(mode: AnalysisMode)
+    suspend fun loadSurahRange(
+        surahNumber: Int = 1,
+        startAyah: Int = 1,
+        endAyah: Int? = null
+    )
+    suspend fun refreshAvailableSurahs()
+    fun setCaptureMode(mode: RecitationCaptureMode)
 
     fun startSession()
     fun pauseSession()
     fun resumeSession()
+    fun submitAyahRecording()
     fun stopSession(logPracticeIfEligible: Boolean = true)
+    fun retryLastFailedSegment()
 
     fun selectAyahInRange(ayahNumber: Int)
     fun startRepeatAyah(ayahNumber: Int)

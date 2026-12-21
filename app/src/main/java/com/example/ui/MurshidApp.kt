@@ -52,6 +52,7 @@ import com.example.ui.screens.home.HomeScreen
 import com.example.ui.screens.home.HomeViewModel
 import com.example.ui.screens.memorization.MemorizationScreen
 import com.example.ui.screens.memorization.MemorizationViewModel
+import com.example.ui.screens.onboarding.OnboardingScreen
 import com.example.ui.screens.progress.ProgressDashboardScreen
 import com.example.ui.screens.progress.ProgressViewModel
 import com.example.ui.screens.quran.QuranLibraryScreen
@@ -70,7 +71,8 @@ import com.example.ui.theme.MurshidTheme
 fun MurshidApp(container: AppContainer) {
     val factory = remember(container) { MurshidViewModelFactory(container) }
     val settingsViewModel: SettingsViewModel = viewModel(factory = factory)
-    val preferences by settingsViewModel.preferences.collectAsStateWithLifecycle()
+    val loadedPrefs by settingsViewModel.loadedPreferences.collectAsStateWithLifecycle()
+    val preferences = loadedPrefs ?: com.example.domain.model.AppPreferences()
 
     val darkTheme = when (preferences.themeMode) {
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
@@ -79,8 +81,15 @@ fun MurshidApp(container: AppContainer) {
     }
 
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var pendingNavigateToQuran by remember { mutableStateOf(false) }
 
     MurshidTheme(darkTheme = darkTheme) {
+        val currentLoadedPrefs = loadedPrefs
+        if (currentLoadedPrefs == null) {
+            Box(modifier = Modifier.fillMaxSize())
+            return@MurshidTheme
+        }
+
         val navController = rememberNavController()
         val navBackStackEntry by navController.currentBackStackEntryAsState()
         val currentDestination = navBackStackEntry?.destination
@@ -92,6 +101,29 @@ fun MurshidApp(container: AppContainer) {
         val tajweedViewModel: TajweedViewModel = viewModel(factory = factory)
         val memorizationViewModel: MemorizationViewModel = viewModel(factory = factory)
         val progressViewModel: ProgressViewModel = viewModel(factory = factory)
+
+        if (!currentLoadedPrefs.hasCompletedOnboarding) {
+            OnboardingScreen(
+                initialUserName = currentLoadedPrefs.userName,
+                onComplete = { enteredName, openDownloader ->
+                    if (openDownloader) {
+                        quranViewModel.startBulkDownload()
+                        pendingNavigateToQuran = true
+                    }
+                    settingsViewModel.completeOnboarding(enteredName)
+                }
+            )
+            return@MurshidTheme
+        }
+
+        androidx.compose.runtime.LaunchedEffect(pendingNavigateToQuran) {
+            if (pendingNavigateToQuran) {
+                pendingNavigateToQuran = false
+                navController.navigate(MurshidRoutes.QURAN) {
+                    launchSingleTop = true
+                }
+            }
+        }
 
         val navigateTopLevel: (String) -> Unit = { route ->
             navController.navigate(route) {
@@ -200,6 +232,7 @@ fun MurshidApp(container: AppContainer) {
                             composable(MurshidRoutes.HOME) {
                                 HomeScreen(
                                     viewModel = homeViewModel,
+                                    userName = preferences.userName,
                                     onNavigate = { route ->
                                         if (route == MurshidRoutes.PROGRESS) {
                                             navController.navigate(MurshidRoutes.PROGRESS) {
@@ -304,7 +337,8 @@ fun MurshidApp(container: AppContainer) {
                 onDismiss = { showSettingsSheet = false },
                 onThemeModeChange = settingsViewModel::setThemeMode,
                 onShowTranslationChange = settingsViewModel::setShowTranslation,
-                onArabicFontSizeChange = settingsViewModel::setArabicFontSize
+                onArabicFontSizeChange = settingsViewModel::setArabicFontSize,
+                onUserNameSave = settingsViewModel::setUserName
             )
         }
     }

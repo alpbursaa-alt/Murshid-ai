@@ -4,9 +4,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.domain.engine.AudioPlaybackState
 import com.example.domain.engine.ReferenceAudioPlayer
-import com.example.domain.model.AnalysisMode
 import com.example.domain.model.LiveRecitationSessionSnapshot
+import com.example.domain.model.RecitationCaptureMode
 import com.example.domain.model.RecitationFinding
+import com.example.domain.model.RecitationSessionState
 import com.example.domain.repository.LiveRecitationRepository
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -26,21 +27,31 @@ class LiveTeacherViewModel(
 
     init {
         viewModelScope.launch {
-            liveRecitationRepository.loadAlFatihaRange(startAyah = 1, endAyah = 7)
+            liveRecitationRepository.refreshAvailableSurahs()
+            liveRecitationRepository.loadSurahRange(surahNumber = 1, startAyah = 1, endAyah = 7)
+        }
+    }
+
+    fun selectSurah(surahNumber: Int) {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.stopSession(logPracticeIfEligible = false)
+        viewModelScope.launch {
+            liveRecitationRepository.loadSurahRange(surahNumber = surahNumber, startAyah = 1, endAyah = null)
         }
     }
 
     fun selectAyahRange(startAyah: Int, endAyah: Int) {
         referenceAudioPlayer.stop()
         liveRecitationRepository.stopSession(logPracticeIfEligible = false)
+        val surahNo = session.value.surahNumber
         viewModelScope.launch {
-            liveRecitationRepository.loadAlFatihaRange(startAyah = startAyah, endAyah = endAyah)
+            liveRecitationRepository.loadSurahRange(surahNumber = surahNo, startAyah = startAyah, endAyah = endAyah)
         }
     }
 
-    fun setAnalysisMode(mode: AnalysisMode) {
+    fun setCaptureMode(mode: RecitationCaptureMode) {
         referenceAudioPlayer.stop()
-        liveRecitationRepository.setAnalysisMode(mode)
+        liveRecitationRepository.setCaptureMode(mode)
     }
 
     fun startSession() {
@@ -57,13 +68,23 @@ class LiveTeacherViewModel(
         liveRecitationRepository.resumeSession()
     }
 
+    fun submitAyahRecording() {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.submitAyahRecording()
+    }
+
     fun stopSession() {
         liveRecitationRepository.stopSession(logPracticeIfEligible = true)
     }
 
+    fun retryLastSegment() {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.retryLastFailedSegment()
+    }
+
     fun stopCaptureOnLeave() {
         val state = session.value.sessionState
-        if (state.isActiveCapture || state == com.example.domain.model.RecitationSessionState.Paused) {
+        if (state.isActiveCapture || state == RecitationSessionState.Paused) {
             liveRecitationRepository.stopSession(logPracticeIfEligible = true)
         }
     }
@@ -88,7 +109,8 @@ class LiveTeacherViewModel(
     fun repeatAyah(ayahNumber: Int) {
         referenceAudioPlayer.stop()
         liveRecitationRepository.startRepeatAyah(ayahNumber)
-        _noticeMessageTr.value = "Fâtiha $ayahNumber. ayet tekrar moduna alındı. Başlat'a basıp okuyabilirsiniz."
+        val surahName = session.value.surahNameTr
+        _noticeMessageTr.value = "$surahName $ayahNumber. ayet tekrar moduna alındı. Başlat'a basıp okuyabilirsiniz."
     }
 
     fun exitRepeatMode() {
@@ -116,6 +138,10 @@ class LiveTeacherViewModel(
                 url = ref.audioUri
             )
         }
+    }
+
+    fun stopReferenceAudio() {
+        referenceAudioPlayer.stop()
     }
 
     fun askTeacherGuidance(questionTr: String? = null, finding: RecitationFinding? = null) {

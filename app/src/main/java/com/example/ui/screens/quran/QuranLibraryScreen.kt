@@ -23,16 +23,20 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.Clear
+import androidx.compose.material.icons.outlined.CloudDone
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -58,6 +62,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.domain.model.BulkDownloadState
 import com.example.domain.model.FeatureStatus
 import com.example.domain.model.QuranConstants
 import com.example.domain.model.QuranDatabaseStatus
@@ -144,10 +149,14 @@ fun QuranLibraryScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Honest Local Database Completeness & JSON Import Panel
+            // Offline 114-Surah Archive & JSON Import Panel
             DatabaseStatusCard(
                 status = state.databaseStatus,
+                cachedSurahCount = state.cachedSurahNumbers.size,
+                bulkDownloadState = state.bulkDownloadState,
                 isImporting = state.isImporting,
+                onDownloadAll = viewModel::startBulkDownload,
+                onCancelDownload = viewModel::cancelBulkDownload,
                 onLoadFatihaTest = viewModel::importBundledTestDataset,
                 onPickJsonFile = { jsonFilePicker.launch(arrayOf("application/json", "text/plain")) }
             )
@@ -278,6 +287,7 @@ fun QuranLibraryScreen(
                         items(state.surahs, key = { it.number }) { surah ->
                             SurahRowCard(
                                 surah = surah,
+                                isCached = surah.number in state.cachedSurahNumbers,
                                 onClick = { onSurahSelected(surah.number, 1) }
                             )
                         }
@@ -299,12 +309,17 @@ fun QuranLibraryScreen(
 @Composable
 private fun DatabaseStatusCard(
     status: QuranDatabaseStatus,
+    cachedSurahCount: Int,
+    bulkDownloadState: BulkDownloadState,
     isImporting: Boolean,
+    onDownloadAll: () -> Unit,
+    onCancelDownload: () -> Unit,
     onLoadFatihaTest: () -> Unit,
     onPickJsonFile: () -> Unit
 ) {
     val extended = MurshidThemeTokens.extended
-    val isComplete = status.isCompleteDatabase
+    val isComplete = status.isCompleteDatabase || cachedSurahCount >= QuranConstants.TOTAL_SURAHS
+    val isDownloading = bulkDownloadState is BulkDownloadState.Downloading
     val bgColor = if (isComplete) extended.statusActiveBg else extended.statusPlannedBg.copy(alpha = 0.72f)
     val accentColor = if (isComplete) extended.statusActiveText else extended.statusPlannedText
 
@@ -319,56 +334,110 @@ private fun DatabaseStatusCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Outlined.Storage,
+                    imageVector = if (isComplete) Icons.Outlined.CloudDone else Icons.Outlined.Storage,
                     contentDescription = null,
                     tint = accentColor,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = status.completionLabelTr,
+                    text = if (isComplete) {
+                        "Tam Çevrimdışı Kur'an Hazır (114 / 114 Sure)"
+                    } else {
+                        "Çevrimdışı Arşiv: $cachedSurahCount / 114 Sure • ${status.loadedAyahCount} Ayet"
+                    },
                     style = MaterialTheme.typography.labelLarge,
                     color = accentColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = "Kelime dizini: ${status.loadedWordCount} • Ses kaydı: ${status.loadedRecitationRefCount} • " +
-                    "Doğrulanmış tecvid işareti: ${status.verifiedAnnotationCount}/${status.loadedAnnotationCount}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (!isComplete && status.loadedAyahCount < QuranConstants.TOTAL_AYAHS) {
+
+            if (bulkDownloadState is BulkDownloadState.Downloading) {
                 Text(
-                    text = "Kısmi veya test verisi asla tam Kur'an veritabanı olarak sunulmaz.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
+                    text = "${bulkDownloadState.completedCount} / ${bulkDownloadState.totalCount} • İndiriliyor: ${bulkDownloadState.currentSurahNumber}. ${bulkDownloadState.currentSurahNameTr}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
+                LinearProgressIndicator(
+                    progress = { bulkDownloadState.progressFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .testTag("bulk_download_progress"),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                )
+            } else {
+                Text(
+                    text = "Kelime dizini: ${status.loadedWordCount} • Ses kaydı: ${status.loadedRecitationRefCount} • " +
+                        "Doğrulanmış tecvid işareti: ${status.verifiedAnnotationCount}/${status.loadedAnnotationCount}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (bulkDownloadState is BulkDownloadState.Error) {
+                    Text(
+                        text = bulkDownloadState.messageTr,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
+
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (isDownloading) {
+                    OutlinedButton(
+                        onClick = onCancelDownload,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.testTag("cancel_bulk_download_button")
+                    ) {
+                        Text("Durdur")
+                    }
+                } else if (!isComplete) {
+                    Button(
+                        onClick = onDownloadAll,
+                        enabled = !isImporting,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier.testTag("download_all_surahs_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudDownload,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(if (cachedSurahCount > 0) "Kalanları İndir" else "114 Sureyi İndir")
+                    }
+                }
+
                 TextButton(
                     onClick = onLoadFatihaTest,
-                    enabled = !isImporting,
+                    enabled = !isImporting && !isDownloading,
                     colors = ButtonDefaults.textButtonColors(contentColor = accentColor),
                     modifier = Modifier.testTag("import_fatiha_test_button")
                 ) {
-                    Text(if (isImporting) "Yükleniyor…" else "Fâtiha Test Seti")
+                    Text(if (isImporting) "Yükleniyor…" else "Fâtiha Hızlı Yükle")
                 }
                 OutlinedButton(
                     onClick = onPickJsonFile,
-                    enabled = !isImporting,
+                    enabled = !isImporting && !isDownloading,
                     border = BorderStroke(0.75.dp, accentColor.copy(alpha = 0.45f)),
                     modifier = Modifier.testTag("import_json_file_button")
                 ) {
@@ -388,8 +457,10 @@ private fun DatabaseStatusCard(
 @Composable
 private fun SurahRowCard(
     surah: Surah,
+    isCached: Boolean,
     onClick: () -> Unit
 ) {
+    val extended = MurshidThemeTokens.extended
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -412,13 +483,27 @@ private fun SurahRowCard(
                 size = 42.dp
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "${surah.nameTurkish} Suresi",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "${surah.nameTurkish} Suresi",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isCached) {
+                        Icon(
+                            imageVector = Icons.Outlined.CloudDone,
+                            contentDescription = "Çevrimdışı hazır",
+                            tint = extended.statusActiveText,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    }
+                }
                 Text(
                     text = "${surah.meaningTurkish} • ${surah.revelationTypeTr} • ${surah.ayahCount} ayet",
                     style = MaterialTheme.typography.bodySmall,

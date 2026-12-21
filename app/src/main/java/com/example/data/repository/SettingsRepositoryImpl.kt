@@ -26,6 +26,8 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         val LAST_SURAH = intPreferencesKey("last_read_surah")
         val LAST_AYAH = intPreferencesKey("last_read_ayah")
         val LAST_SURAH_NAME = stringPreferencesKey("last_read_surah_name")
+        val USER_NAME = stringPreferencesKey("user_name")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
     }
 
     override val preferences: Flow<AppPreferences> = context.murshidDataStore.data.map { prefs ->
@@ -37,7 +39,9 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             arabicFontSizeSp = prefs[Keys.ARABIC_FONT_SIZE] ?: 28f,
             lastReadSurahNumber = prefs[Keys.LAST_SURAH] ?: 1,
             lastReadAyahNumber = prefs[Keys.LAST_AYAH] ?: 1,
-            lastReadSurahNameTr = prefs[Keys.LAST_SURAH_NAME] ?: "Fâtiha"
+            lastReadSurahNameTr = prefs[Keys.LAST_SURAH_NAME] ?: "Fâtiha",
+            userName = prefs[Keys.USER_NAME].orEmpty(),
+            hasCompletedOnboarding = prefs[Keys.ONBOARDING_COMPLETED] ?: false
         )
     }
 
@@ -62,6 +66,18 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             it[Keys.LAST_SURAH] = surahNumber
             it[Keys.LAST_AYAH] = ayahNumber
             it[Keys.LAST_SURAH_NAME] = surahNameTurkish
+        }
+    }
+
+    override suspend fun setUserName(name: String) {
+        context.murshidDataStore.edit {
+            it[Keys.USER_NAME] = name.trim().take(40)
+        }
+    }
+
+    override suspend fun setOnboardingCompleted(completed: Boolean) {
+        context.murshidDataStore.edit {
+            it[Keys.ONBOARDING_COMPLETED] = completed
         }
     }
 }

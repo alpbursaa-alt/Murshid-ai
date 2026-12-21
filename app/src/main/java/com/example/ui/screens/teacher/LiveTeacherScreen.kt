@@ -4,13 +4,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,27 +15,30 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Replay
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.School
+import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -60,22 +58,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.R
 import com.example.domain.engine.AudioPlaybackState
-import com.example.domain.model.AnalysisMode
+import com.example.domain.model.RecitationCaptureMode
 import com.example.domain.model.RecitationSessionState
 import com.example.ui.components.LiveAudioWaveform
-import com.example.ui.components.ManuscriptDivider
-import com.example.ui.components.RubElHizbBadge
+import com.example.ui.components.EmptyOrErrorStateCard
 import com.example.ui.theme.MurshidThemeTokens
 
 @Composable
@@ -87,56 +80,49 @@ fun LiveTeacherScreen(
     val context = LocalContext.current
     val session by viewModel.session.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
-    val noticeMessage by viewModel.noticeMessageTr.collectAsStateWithLifecycle()
-
+    val notice by viewModel.noticeMessageTr.collectAsStateWithLifecycle()
     val extended = MurshidThemeTokens.extended
     val snackbarHostState = remember { SnackbarHostState() }
-    var showPermissionRationale by remember { mutableStateOf(false) }
 
-    val micPermissionLauncher = rememberLauncherForActivityResult(
+    var showSurahPicker by remember { mutableStateOf(false) }
+    var highlightedWordIndex by remember { mutableStateOf<Int?>(null) }
+
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        hasMicPermission = granted
         if (granted) {
             viewModel.startSession()
-        } else {
-            showPermissionRationale = true
         }
     }
 
-    LaunchedEffect(noticeMessage) {
-        noticeMessage?.let {
-            snackbarHostState.showSnackbar(it)
-            viewModel.clearNotice()
-        }
-    }
-
-    // Never leave microphone recording active when user leaves this screen
+    // Never record in background when leaving screen
     DisposableEffect(Unit) {
         onDispose {
             viewModel.stopCaptureOnLeave()
         }
     }
 
-    val isMockMode = session.mode == AnalysisMode.UI_TEST_MOCK
-    val isActiveCapture = session.sessionState.isActiveCapture
-    val isPaused = session.sessionState == RecitationSessionState.Paused
-    val isConnecting = session.sessionState == RecitationSessionState.Connecting
-
-    val startOrVerifyPermission = {
-        if (isMockMode) {
-            viewModel.startSession()
-        } else {
-            val granted = ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                viewModel.startSession()
-            } else {
-                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-            }
+    LaunchedEffect(notice) {
+        notice?.let {
+            snackbarHostState.showSnackbar(it)
+            viewModel.clearNotice()
         }
     }
+
+    val isRecording = session.sessionState == RecitationSessionState.Listening
+    val isPaused = session.sessionState == RecitationSessionState.Paused
+    val isAnalyzing = session.sessionState == RecitationSessionState.AnalyzingSegment
+    val canChangeSelection = !isRecording && !isPaused && !isAnalyzing
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
@@ -146,539 +132,521 @@ fun LiveTeacherScreen(
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header & Live Connection State
-            item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Canlı Kur'an Hocası",
-                                style = MaterialTheme.typography.headlineLarge,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Text(
-                                text = "Kontrollü prototip: Fâtiha Suresi (${session.startAyah}–${session.endAyah}. ayetler)",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        RubElHizbBadge(number = session.surahNumber, size = 40.dp)
-                    }
-
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        StatusPill(
-                            text = session.sessionState.labelTr,
-                            bg = when (session.sessionState) {
-                                is RecitationSessionState.Error -> MaterialTheme.colorScheme.errorContainer
-                                RecitationSessionState.Listening,
-                                RecitationSessionState.AnalyzingSegment -> extended.statusActiveBg
-                                RecitationSessionState.Paused,
-                                RecitationSessionState.Connecting -> extended.statusPlannedBg
-                                else -> extended.statusInfraBg
-                            },
-                            fg = when (session.sessionState) {
-                                is RecitationSessionState.Error -> MaterialTheme.colorScheme.onErrorContainer
-                                RecitationSessionState.Listening,
-                                RecitationSessionState.AnalyzingSegment -> extended.statusActiveText
-                                RecitationSessionState.Paused,
-                                RecitationSessionState.Connecting -> extended.statusPlannedText
-                                else -> extended.statusInfraText
-                            }
-                        )
-                        Text(
-                            text = session.connectionStatusTr,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            // Real Firebase AI Logic vs UI Test Mock Switcher
-            item {
-                AnalysisModeSwitcher(
-                    selectedMode = session.mode,
-                    onModeSelected = viewModel::setAnalysisMode
-                )
-            }
-
-            // Active Ayah Card with Real-Time Word Highlighting (Primary Focal Point)
-            item {
-                val ayah = session.currentAyah
-                val wordsForAyah = session.alignedWords.filter { it.ayahNumber == ayah?.numberInSurah }
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    border = BorderStroke(1.dp, extended.goldAccent.copy(alpha = 0.6f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        when {
-                            session.isLoadingAyahs -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(120.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator()
-                                }
-                            }
-                            session.dataErrorTr != null -> {
-                                Text(
-                                    text = session.dataErrorTr.orEmpty(),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.error,
-                                    textAlign = TextAlign.Center,
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            ayah != null -> {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column {
-                                        Text(
-                                            text = "Fâtiha • ${ayah.numberInSurah}. Ayet",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            color = extended.goldAccent
-                                        )
-                                        if (session.isRepeatingPassage &&
-                                            session.repeatingAyahNumber == ayah.numberInSurah
-                                        ) {
-                                            Text(
-                                                text = "Tekrar Modu Açık",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
-                                    Row {
-                                        IconButton(
-                                            onClick = viewModel::previousAyah,
-                                            enabled = session.currentAyahIndex > 0
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                                contentDescription = "Önceki ayet"
-                                            )
-                                        }
-                                        IconButton(
-                                            onClick = viewModel::nextAyah,
-                                            enabled = session.currentAyahIndex < session.selectedAyahs.lastIndex
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.ArrowForward,
-                                                contentDescription = "Sonraki ayet"
-                                            )
-                                        }
-                                    }
-                                }
-
-                                WordHighlightedArabicVerse(
-                                    words = wordsForAyah,
-                                    onWordClick = { word ->
-                                        viewModel.askTeacherGuidance(
-                                            questionTr = "Bu ayetteki '${word.textArabicUthmani}' kelimesini nasıl daha güzel telaffuz edebilirim?"
-                                        )
-                                    }
-                                )
-
-                                if (ayah.translationTurkish.isNotBlank()) {
-                                    ManuscriptDivider()
-                                    Text(
-                                        text = ayah.translationTurkish,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        textAlign = TextAlign.Center,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    val isPlayingThis = playbackState is AudioPlaybackState.Playing &&
-                                        (playbackState as AudioPlaybackState.Playing).ayahNumber == ayah.numberInSurah &&
-                                        (playbackState as AudioPlaybackState.Playing).surahNumber == ayah.surahNumber
-                                    OutlinedButton(
-                                        onClick = { viewModel.playReferenceAudio() },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("teacher_play_reference_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isPlayingThis) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (isPlayingThis) "Duraklat" else "Referans Ses",
-                                            style = MaterialTheme.typography.labelMedium
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
-                                            if (session.isRepeatingPassage) viewModel.exitRepeatMode()
-                                            else viewModel.repeatAyah(ayah.numberInSurah)
-                                        },
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("teacher_repeat_ayah_button")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Filled.Replay,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = if (session.isRepeatingPassage) "Tekrarı Kapat" else "Ayeti Tekrarla",
-                                            style = MaterialTheme.typography.labelMedium
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Al-Fatiha Ayah Range Selector (compact, secondary to Arabic recitation)
-            item {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
-                ) {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Ayet Aralığı (Fâtiha Suresi)",
-                                style = MaterialTheme.typography.titleSmall
-                            )
-                            Text(
-                                text = "%${(session.progressFraction * 100).toInt()} ilerleme",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { session.progressFraction },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(6.dp),
-                            color = extended.goldAccent,
-                            trackColor = MaterialTheme.colorScheme.surfaceVariant
-                        )
-                        AlFatihaRangeSelector(
-                            selectedStart = session.startAyah,
-                            selectedEnd = session.endAyah,
-                            onSelectRange = viewModel::selectAyahRange
-                        )
-                    }
-                }
-            }
-
-            // Listening Animation + Start / Pause / Resume / Stop Controls
-            item {
-                val pulseTransition = rememberInfiniteTransition(label = "mic_pulse")
-                val pulseScale by pulseTransition.animateFloat(
-                    initialValue = 1f,
-                    targetValue = if (isActiveCapture) 1.12f else 1f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(900),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "pulse_scale"
-                )
-
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.large,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = when {
-                                    isActiveCapture -> if (isMockMode) "Simülasyon Akıyor" else "Tilavet Dinleniyor"
-                                    isPaused -> "Oturum Duraklatıldı"
-                                    isConnecting -> "Bağlanıyor..."
-                                    else -> "Oturum Hazır"
-                                },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = if (isActiveCapture) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "${formatRecitationTime(session.elapsedSeconds)} • ${String.format("%.0f", session.decibels)} dB • ${session.processedSegmentCount} bölüm",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        LiveAudioWaveform(
-                            levels = session.telemetryLevels,
-                            isActive = isActiveCapture
-                        )
-
-                        Box(contentAlignment = Alignment.Center) {
-                            if (isActiveCapture) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(78.dp)
-                                        .scale(pulseScale)
-                                        .background(
-                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
-                                            shape = CircleShape
-                                        )
-                                )
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .background(
-                                        color = if (isActiveCapture) MaterialTheme.colorScheme.primary
-                                        else if (isPaused) extended.goldAccent
-                                        else MaterialTheme.colorScheme.primary,
-                                        shape = CircleShape
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = when {
-                                        isActiveCapture -> Icons.Filled.Mic
-                                        isPaused -> Icons.Filled.Pause
-                                        else -> Icons.Filled.Mic
-                                    },
-                                    contentDescription = stringResource(R.string.cd_microphone),
-                                    tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
-                        }
-
-                        // Explicit Start / Pause / Resume / Stop row
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            when {
-                                !isActiveCapture && !isPaused -> {
-                                    Button(
-                                        onClick = startOrVerifyPermission,
-                                        enabled = !session.isLoadingAyahs && session.selectedAyahs.isNotEmpty(),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("session_start_button")
-                                    ) {
-                                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            if (isMockMode) "UI Test Oturumunu Başlat" else "Oturumu Başlat"
-                                        )
-                                    }
-                                }
-                                isActiveCapture -> {
-                                    OutlinedButton(
-                                        onClick = viewModel::pauseSession,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("session_pause_button")
-                                    ) {
-                                        Icon(Icons.Filled.Pause, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Duraklat")
-                                    }
-                                    Button(
-                                        onClick = viewModel::stopSession,
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.error
-                                        ),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("session_stop_button")
-                                    ) {
-                                        Icon(Icons.Filled.Stop, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Durdur")
-                                    }
-                                }
-                                isPaused -> {
-                                    Button(
-                                        onClick = viewModel::resumeSession,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("session_resume_button")
-                                    ) {
-                                        Icon(Icons.Filled.PlayArrow, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Devam Et")
-                                    }
-                                    OutlinedButton(
-                                        onClick = viewModel::stopSession,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("session_stop_button")
-                                    ) {
-                                        Icon(Icons.Filled.Stop, contentDescription = null)
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text("Durdur")
-                                    }
-                                }
-                            }
-                        }
-
-                        Text(
-                            text = "Gizlilik: Mikrofon yalnızca siz Başlat'a dokunduğunuzda açılır; arka planda sürekli kayıt yapılmaz.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-
-                        val errorState = session.sessionState as? RecitationSessionState.Error
-                        if (errorState != null) {
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.errorContainer,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        text = errorState.messageTr,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onErrorContainer,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    TextButton(onClick = viewModel::clearError) {
-                                        Text("Kapat")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Streaming AI Teacher Guidance Panel
-            item {
-                TeacherGuidanceCard(
-                    streamText = session.teacherStreamText,
-                    isResponding = session.isTeacherResponding,
-                    isMockMode = isMockMode,
-                    messages = session.teacherMessages,
-                    onAskGuidance = { q -> viewModel.askTeacherGuidance(questionTr = q) }
-                )
-            }
-
-            // Timestamped Feedback Panel Header
+            // Header
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "Zaman Damgalı Geri Bildirim (${session.findings.size})",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    TextButton(onClick = onOpenTajweed) {
-                        Text("Tecvid Akademisi")
-                    }
-                }
-            }
-
-            if (session.findings.isEmpty()) {
-                item {
-                    SessionEmptyFindingsCard(isMockMode = isMockMode)
-                }
-            } else {
-                items(session.findings, key = { it.id }) { finding ->
-                    RecitationFindingCard(
-                        finding = finding,
-                        onListenReference = {
-                            viewModel.playReferenceAudio(finding.surahNumber, finding.ayahNumber)
-                        },
-                        onRepeatAyah = {
-                            viewModel.repeatAyah(finding.ayahNumber)
-                        },
-                        onAskTeacher = {
-                            viewModel.askTeacherGuidance(
-                                questionTr = "Bu geri bildirimi bana sade şekilde tekrar açıklar mısınız?",
-                                finding = finding
-                            )
-                        }
-                    )
-                }
-            }
-
-            // Transparent Integrity Footer
-            item {
-                Surface(
-                    shape = MaterialTheme.shapes.medium,
-                    color = extended.statusPlannedBg.copy(alpha = 0.7f),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Info,
-                            contentDescription = null,
-                            tint = extended.statusPlannedText,
-                            modifier = Modifier.size(18.dp)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Canlı Kur'an Hocası",
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Dürüstlük Notu: Uzmanlaşmış Kur'an ASR ve akustik Tecvid/Mahreç modelleri ayrı arayüzler arkasında planlanmaktadır. Bu aşamada belirsiz veya eksik analiz sonuçları kesin hata olarak sunulmaz.",
+                            text = session.connectionStatusTr,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            isRecording -> extended.statusActiveBg
+                            isAnalyzing -> extended.statusPlannedBg
+                            session.sessionState is RecitationSessionState.Error -> MaterialTheme.colorScheme.errorContainer
+                            else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                        }
+                    ) {
+                        Text(
+                            text = session.sessionState.labelTr,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = when {
+                                isRecording -> extended.statusActiveText
+                                isAnalyzing -> extended.statusPlannedText
+                                session.sessionState is RecitationSessionState.Error -> MaterialTheme.colorScheme.onErrorContainer
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(16.dp)) }
+            // Capture mode selector (Ayah-by-Ayah vs Continuous VAD)
+            item {
+                CaptureModeSwitcher(
+                    selectedMode = session.captureMode,
+                    enabled = canChangeSelection,
+                    onModeSelected = viewModel::setCaptureMode
+                )
+            }
+
+            // Error banner + One-Tap Retry if recording was preserved
+            if (session.sessionState is RecitationSessionState.Error || session.canRetryLastSegment) {
+                item {
+                    val errMsg = (session.sessionState as? RecitationSessionState.Error)?.messageTr
+                        ?: session.lastErrorMessageTr
+                        ?: "Son ses kaydı analiz edilemedi."
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = errMsg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (session.canRetryLastSegment) {
+                                    Button(
+                                        onClick = viewModel::retryLastSegment,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ),
+                                        modifier = Modifier
+                                            .heightIn(min = 48.dp)
+                                            .testTag("retry_last_segment_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Refresh,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Kaydı Yeniden Analiz Et")
+                                    }
+                                }
+                                TextButton(
+                                    onClick = viewModel::clearError,
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                ) {
+                                    Text("Kapat")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Loading / Data error states
+            if (session.isLoadingAyahs) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = "Sure ayetleri yükleniyor…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            } else if (session.dataErrorTr != null && session.selectedAyahs.isEmpty()) {
+                item {
+                    EmptyOrErrorStateCard(
+                        icon = Icons.Outlined.ErrorOutline,
+                        titleTr = "Ayetler Yüklenemedi",
+                        messageTr = session.dataErrorTr.orEmpty(),
+                        actionLabelTr = "Tekrar Dene",
+                        onActionClick = { viewModel.selectSurah(session.surahNumber) }
+                    )
+                }
+            } else {
+                // Current Ayah Word-by-Word Error Map Card (Hero priority)
+                val activeAyah = session.currentAyah
+                if (activeAyah != null) {
+                    item {
+                        val ayahWords = session.alignedWords.filter { it.ayahNumber == activeAyah.numberInSurah }
+                        val currentPlaying = playbackState as? AudioPlaybackState.Playing
+                        val isPlayingThis = currentPlaying != null &&
+                            currentPlaying.surahNumber == activeAyah.surahNumber &&
+                            currentPlaying.ayahNumber == activeAyah.numberInSurah
+
+                        AlignedAyahDisplayCard(
+                            surahNameTr = session.surahNameTr,
+                            ayah = activeAyah,
+                            words = ayahWords,
+                            heardTranscriptArabic = session.lastHeardTranscriptArabic,
+                            scorePercent = session.lastScorePercent,
+                            lastResultWasClear = session.lastResultWasClear,
+                            lastResultSummaryTr = session.lastResultSummaryTr,
+                            modelNameUsed = session.analyzedByModelName,
+                            isPlayingReference = isPlayingThis,
+                            isRepeatingThisAyah = session.isRepeatingPassage &&
+                                session.repeatingAyahNumber == activeAyah.numberInSurah,
+                            onWordTapped = { word ->
+                                highlightedWordIndex = word.wordIndexInAyah
+                            },
+                            onPlayReference = {
+                                if (isPlayingThis) {
+                                    viewModel.stopReferenceAudio()
+                                } else {
+                                    viewModel.playReferenceAudio(activeAyah.surahNumber, activeAyah.numberInSurah)
+                                }
+                            },
+                            onRepeatAyah = { viewModel.repeatAyah(activeAyah.numberInSurah) },
+                            onAskGuidance = { viewModel.askTeacherGuidance() }
+                        )
+                    }
+
+                    // Quick Ayah Navigation Row
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    highlightedWordIndex = null
+                                    viewModel.previousAyah()
+                                },
+                                enabled = canChangeSelection && session.currentAyahIndex > 0,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Önceki")
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(horizontal = 8.dp)
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)
+                            ) {
+                                session.selectedAyahs.forEach { ayah ->
+                                    FilterChip(
+                                        selected = ayah.numberInSurah == activeAyah.numberInSurah,
+                                        enabled = canChangeSelection,
+                                        onClick = {
+                                            highlightedWordIndex = null
+                                            viewModel.selectAyah(ayah.numberInSurah)
+                                        },
+                                        label = { Text("${ayah.numberInSurah}") }
+                                    )
+                                }
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    highlightedWordIndex = null
+                                    viewModel.nextAyah()
+                                },
+                                enabled = canChangeSelection && session.currentAyahIndex < session.selectedAyahs.lastIndex,
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text("Sonraki")
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+
+                // Live Audio Waveform & Primary Recording Controls
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isAnalyzing) "Firebase AI analiz ediyor…"
+                                    else "${session.elapsedSeconds} sn • ${session.decibels.toInt()} dB",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (session.pendingQueueCount > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = extended.statusPlannedBg
+                                    ) {
+                                        Text(
+                                            text = "Kuyrukta: ${session.pendingQueueCount}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = extended.statusPlannedText,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            LiveAudioWaveform(
+                                levels = session.telemetryLevels,
+                                isActive = isRecording,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                            )
+
+                            if (isAnalyzing) {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+
+                            // Primary Action Row
+                            if (!isRecording && !isPaused && !isAnalyzing) {
+                                Button(
+                                    onClick = {
+                                        highlightedWordIndex = null
+                                        if (hasMicPermission) {
+                                            viewModel.startSession()
+                                        } else {
+                                            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                        .testTag("start_recitation_button"),
+                                    shape = MaterialTheme.shapes.medium
+                                ) {
+                                    Icon(Icons.Outlined.Mic, contentDescription = null, modifier = Modifier.size(20.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        if (session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
+                                            "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Oku ve Kontrol Et"
+                                        } else {
+                                            "Kesintisiz Dinlemeyi Başlat"
+                                        }
+                                    )
+                                }
+                            } else if (isRecording && session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = viewModel::submitAyahRecording,
+                                        modifier = Modifier
+                                            .weight(1.4f)
+                                            .height(52.dp)
+                                            .testTag("submit_ayah_check_button"),
+                                        shape = MaterialTheme.shapes.medium,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            contentColor = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    ) {
+                                        Icon(Icons.Outlined.CheckCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Bitir & Kontrol Et")
+                                    }
+                                    OutlinedButton(
+                                        onClick = viewModel::stopSession,
+                                        modifier = Modifier
+                                            .weight(0.6f)
+                                            .height(52.dp)
+                                            .testTag("stop_recitation_button"),
+                                        shape = MaterialTheme.shapes.medium
+                                    ) {
+                                        Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    }
+                                }
+                            } else if (isRecording || isPaused) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { if (isPaused) viewModel.resumeSession() else viewModel.pauseSession() },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(52.dp)
+                                            .testTag("pause_resume_button"),
+                                        shape = MaterialTheme.shapes.medium
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(if (isPaused) "Devam Et" else "Duraklat")
+                                    }
+                                    Button(
+                                        onClick = viewModel::stopSession,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = MaterialTheme.colorScheme.error,
+                                            contentColor = MaterialTheme.colorScheme.onError
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(52.dp)
+                                            .testTag("stop_recitation_button"),
+                                        shape = MaterialTheme.shapes.medium
+                                    ) {
+                                        Icon(Icons.Outlined.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Bitir")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Surah & Range Selector Card
+                item {
+                    AyahRangeCompactSelector(
+                        surahNameTr = session.surahNameTr,
+                        totalAyahCount = session.allAvailableAyahs.size.coerceAtLeast(1),
+                        startAyah = session.startAyah,
+                        endAyah = session.endAyah,
+                        enabled = canChangeSelection,
+                        onSelectRange = { s, e ->
+                            highlightedWordIndex = null
+                            viewModel.selectAyahRange(s, e)
+                        },
+                        onOpenSurahPicker = { showSurahPicker = true }
+                    )
+                }
+
+                // Summary Strip of Word Results
+                if (session.processedSegmentCount > 0) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StatMiniChip(
+                                label = "Doğru",
+                                value = "${session.correctWordCount}",
+                                bg = extended.statusActiveBg,
+                                fg = extended.statusActiveText,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatMiniChip(
+                                label = "Hata",
+                                value = "${session.mistakeCount}",
+                                bg = MaterialTheme.colorScheme.errorContainer,
+                                fg = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            StatMiniChip(
+                                label = "Dikkat",
+                                value = "${session.cautionCount}",
+                                bg = extended.statusPlannedBg,
+                                fg = extended.statusPlannedText,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // Findings List
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Hata & Düzeltme Bulguları (${session.findings.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        TextButton(onClick = onOpenTajweed) {
+                            Icon(Icons.Outlined.School, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Tecvid")
+                        }
+                    }
+                }
+
+                if (session.findings.isEmpty()) {
+                    item {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow
+                        ) {
+                            Text(
+                                text = "Henüz bulgu yok. Ayeti okuyup 'Bitir & Kontrol Et' dediğinizde her kelimenin durumu ve düzeltme önerileri burada listelenir. Belirsiz sesler asla kesin hata sayılmaz.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(14.dp)
+                            )
+                        }
+                    }
+                } else {
+                    items(session.findings, key = { it.id }) { finding ->
+                        FindingCard(
+                            finding = finding,
+                            isHighlighted = highlightedWordIndex != null && finding.wordIndex == highlightedWordIndex,
+                            onListenReference = {
+                                viewModel.playReferenceAudio(finding.surahNumber, finding.ayahNumber)
+                            },
+                            onRepeatAyah = { viewModel.repeatAyah(finding.ayahNumber) },
+                            onAskTeacher = { viewModel.askTeacherGuidance(finding = finding) }
+                        )
+                    }
+                }
+
+                // AI Teacher Guidance Chat Card
+                item {
+                    TeacherGuidanceCard(
+                        streamText = session.teacherStreamText,
+                        isResponding = session.isTeacherResponding,
+                        messages = session.teacherMessages,
+                        onQuickQuestion = { q -> viewModel.askTeacherGuidance(questionTr = q) }
+                    )
+                }
+
+                item { Spacer(modifier = Modifier.height(16.dp)) }
+            }
         }
 
         SnackbarHost(
@@ -689,43 +657,49 @@ fun LiveTeacherScreen(
         )
     }
 
-    if (showPermissionRationale) {
-        AlertDialog(
-            onDismissRequest = { showPermissionRationale = false },
-            title = { Text("Mikrofon İzni Gerekli") },
-            text = { Text(stringResource(R.string.mic_permission_rationale)) },
-            confirmButton = {
-                Button(onClick = {
-                    showPermissionRationale = false
-                    micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                }) {
-                    Text(stringResource(R.string.mic_permission_grant))
-                }
+    if (showSurahPicker) {
+        SurahPickerBottomSheet(
+            surahs = session.availableSurahs,
+            cachedSurahNumbers = session.cachedSurahNumbers,
+            selectedSurahNumber = session.surahNumber,
+            onSurahSelected = { num ->
+                showSurahPicker = false
+                highlightedWordIndex = null
+                viewModel.selectSurah(num)
             },
-            dismissButton = {
-                TextButton(onClick = { showPermissionRationale = false }) {
-                    Text("Vazgeç")
-                }
-            }
+            onDismiss = { showSurahPicker = false }
         )
     }
 }
 
 @Composable
-private fun StatusPill(
-    text: String,
+private fun StatMiniChip(
+    label: String,
+    value: String,
     bg: androidx.compose.ui.graphics.Color,
-    fg: androidx.compose.ui.graphics.Color
+    fg: androidx.compose.ui.graphics.Color,
+    modifier: Modifier = Modifier
 ) {
     Surface(
-        shape = RoundedCornerShape(999.dp),
+        modifier = modifier,
+        shape = MaterialTheme.shapes.small,
         color = bg
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = fg,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-        )
+        Column(
+            modifier = Modifier.padding(vertical = 8.dp, horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = fg
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = fg
+            )
+        }
     }
 }

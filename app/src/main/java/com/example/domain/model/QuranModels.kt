@@ -137,3 +137,32 @@ sealed class DataResult<out T> {
     data class Success<T>(val data: T, val isFromCache: Boolean = false) : DataResult<T>()
     data class Error(val messageTr: String, val cause: Throwable? = null) : DataResult<Nothing>()
 }
+
+sealed class BulkDownloadState {
+    data object Idle : BulkDownloadState()
+    data class Downloading(
+        val completedCount: Int,
+        val totalCount: Int,
+        val currentSurahNumber: Int,
+        val currentSurahNameTr: String,
+        val skippedCount: Int = 0
+    ) : BulkDownloadState() {
+        val progressFraction: Float
+            get() = if (totalCount <= 0) 0f else (completedCount.toFloat() / totalCount.toFloat()).coerceIn(0f, 1f)
+    }
+    data class Completed(
+        val downloadedCount: Int,
+        val skippedCount: Int,
+        val failedSurahs: List<Int> = emptyList()
+    ) : BulkDownloadState()
+    data class Cancelled(
+        val completedCount: Int,
+        val totalCount: Int
+    ) : BulkDownloadState()
+    data class Error(
+        val messageTr: String,
+        val completedCount: Int,
+        val totalCount: Int,
+        val failedSurahs: List<Int> = emptyList()
+    ) : BulkDownloadState()
+}

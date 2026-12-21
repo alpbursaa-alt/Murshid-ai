@@ -10,4 +10,6 @@ interface SettingsRepository {
     suspend fun setShowTurkishTranslation(show: Boolean)
     suspend fun setArabicFontSizeSp(sizeSp: Float)
     suspend fun updateLastRead(surahNumber: Int, ayahNumber: Int, surahNameTurkish: String)
+    suspend fun setUserName(name: String)
+    suspend fun setOnboardingCompleted(completed: Boolean)
 }

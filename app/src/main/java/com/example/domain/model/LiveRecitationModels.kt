@@ -1,19 +1,19 @@
 package com.example.domain.model
 
-enum class AnalysisMode(
+enum class RecitationCaptureMode(
     val labelTr: String,
     val shortLabelTr: String,
     val descriptionTr: String
 ) {
-    FIREBASE_AI_LOGIC(
-        labelTr = "Gerçek AI (Firebase AI Logic)",
-        shortLabelTr = "Gerçek AI",
-        descriptionTr = "Mikrofon ses parçaları Firebase AI Logic üzerinden güvenli biçimde analiz edilir. Belirsiz sonuçlar kesin hata olarak işaretlenmez."
+    AYAH_BY_AYAH(
+        labelTr = "Ayet Bazlı Kontrol",
+        shortLabelTr = "Ayet Bazlı",
+        descriptionTr = "Tek ayeti bölmeden okuyup 'Kontrol Et' dediğinizde tüm kelimeler yüksek doğrulukla incelenir."
     ),
-    UI_TEST_MOCK(
-        labelTr = "UI Test / Demo (Örnek Veri)",
-        shortLabelTr = "Test / Demo",
-        descriptionTr = "Arayüz testleri için ayrılmış simülasyon modudur. Gerçek mikrofon analizi yapmaz; örnek bulgular 'TEST' etiketiyle gösterilir."
+    CONTINUOUS_VAD(
+        labelTr = "Kesintisiz (Akıllı Duraklama)",
+        shortLabelTr = "Kesintisiz",
+        descriptionTr = "Nefes ve durak aralarını otomatik algılayarak bölümleri sırayla analiz kuyruğuna gönderir."
     )
 }
 
@@ -25,20 +25,21 @@ sealed class RecitationSessionState(
     data object Connecting : RecitationSessionState("Bağlanıyor...", false)
     data object Listening : RecitationSessionState("Dinliyor", true)
     data object Paused : RecitationSessionState("Duraklatıldı", false)
-    data object AnalyzingSegment : RecitationSessionState("Bölüm İnceleniyor...", true)
+    data object AnalyzingSegment : RecitationSessionState("Analiz Ediliyor...", true)
     data object Completed : RecitationSessionState("Tamamlandı", false)
     data class Error(val messageTr: String) : RecitationSessionState("Hata", false)
 }
 
-/**
- * Six-category finding taxonomy ensuring uncertain predictions, noise, or incomplete analysis
- * are never presented as confirmed mistakes.
- */
 enum class FindingCategory(
     val labelTr: String,
     val shortLabelTr: String,
     val isConfirmedMistake: Boolean
 ) {
+    CORRECT_RECITATION(
+        labelTr = "Doğru Okuma",
+        shortLabelTr = "Doğru",
+        isConfirmedMistake = false
+    ),
     CONFIRMED_TEXTUAL_MISTAKE(
         labelTr = "Doğrulanmış Metin Hatası",
         shortLabelTr = "Metin Hatası",
@@ -76,8 +77,10 @@ data class RecitationFinding(
     val timestampSeconds: Int,
     val surahNumber: Int,
     val ayahNumber: Int,
-    val wordIndex: Int? = null,
+    val wordIndex: Int? = null, // 1-based index in ayah
     val wordArabic: String? = null,
+    val expectedWordArabic: String? = null,
+    val heardWordArabic: String? = null,
     val category: FindingCategory,
     val confidenceLabelTr: String,
     val titleTr: String,
@@ -92,9 +95,19 @@ enum class WordAlignmentStatus {
     PENDING,
     ACTIVE,
     RECOGNIZED,
+    OMITTED,
+    WRONG_WORD,
     NEEDS_ATTENTION,
     UNCERTAIN
 }
+
+data class WordAssessment(
+    val wordIndexInAyah: Int, // 1-based
+    val expectedWordArabic: String,
+    val heardWordArabic: String? = null,
+    val status: WordAlignmentStatus,
+    val noteTr: String? = null
+)
 
 data class AlignedQuranWord(
     val globalIndex: Int,
@@ -102,6 +115,7 @@ data class AlignedQuranWord(
     val ayahNumber: Int,
     val wordIndexInAyah: Int,
     val textArabicUthmani: String,
+    val heardWordArabic: String? = null,
     val status: WordAlignmentStatus = WordAlignmentStatus.PENDING
 )
 
@@ -112,7 +126,8 @@ data class AudioSegment(
     val durationMs: Long,
     val startOffsetSeconds: Int,
     val rmsDecibels: Float,
-    val isLikelyNoise: Boolean
+    val isLikelyNoise: Boolean,
+    val targetAyahNumber: Int? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -122,6 +137,7 @@ data class AudioSegment(
             startOffsetSeconds == other.startOffsetSeconds &&
             rmsDecibels == other.rmsDecibels &&
             isLikelyNoise == other.isLikelyNoise &&
+            targetAyahNumber == other.targetAyahNumber &&
             pcm16kMonoBytes.contentEquals(other.pcm16kMonoBytes) &&
             wavBytes.contentEquals(other.wavBytes)
     }
@@ -134,6 +150,7 @@ data class AudioSegment(
         result = 31 * result + startOffsetSeconds
         result = 31 * result + rmsDecibels.hashCode()
         result = 31 * result + isLikelyNoise.hashCode()
+        result = 31 * result + (targetAyahNumber ?: 0)
         return result
     }
 }
@@ -153,12 +170,15 @@ data class TeacherChatMessage(
 )
 
 data class LiveRecitationSessionSnapshot(
-    val mode: AnalysisMode = AnalysisMode.FIREBASE_AI_LOGIC,
+    val captureMode: RecitationCaptureMode = RecitationCaptureMode.AYAH_BY_AYAH,
     val sessionState: RecitationSessionState = RecitationSessionState.Idle,
     val surahNumber: Int = 1,
     val surahNameTr: String = "Fâtiha",
     val startAyah: Int = 1,
     val endAyah: Int = 7,
+    val availableSurahs: List<Surah> = emptyList(),
+    val cachedSurahNumbers: Set<Int> = emptySet(),
+    val isLoadingSurahs: Boolean = false,
     val allAvailableAyahs: List<Ayah> = emptyList(),
     val selectedAyahs: List<Ayah> = emptyList(),
     val alignedWords: List<AlignedQuranWord> = emptyList(),
@@ -168,26 +188,48 @@ data class LiveRecitationSessionSnapshot(
     val telemetryLevels: List<Float> = List(28) { 0.06f },
     val decibels: Float = 0f,
     val processedSegmentCount: Int = 0,
+    val pendingQueueCount: Int = 0,
     val findings: List<RecitationFinding> = emptyList(),
     val teacherStreamText: String = "",
     val isTeacherResponding: Boolean = false,
     val teacherMessages: List<TeacherChatMessage> = emptyList(),
+    val lastHeardTranscriptArabic: String? = null,
+    val lastScorePercent: Int? = null,
+    val lastResultSummaryTr: String? = null,
+    val lastResultWasClear: Boolean = false,
+    val analyzedByModelName: String? = null,
+    val lastFailedSegment: AudioSegment? = null,
+    val lastErrorMessageTr: String? = null,
     val isRepeatingPassage: Boolean = false,
     val repeatingAyahNumber: Int? = null,
-    val connectionStatusTr: String = "Hazır • Altyapı Bağlı",
+    val connectionStatusTr: String = "Hazır • Firebase AI Logic",
     val isLoadingAyahs: Boolean = false,
     val dataErrorTr: String? = null
 ) {
     val currentAyah: Ayah?
         get() = selectedAyahs.getOrNull(currentAyahIndex)
 
+    val canRetryLastSegment: Boolean
+        get() = lastFailedSegment != null && !sessionState.isActiveCapture
+
+    val mistakeCount: Int
+        get() = alignedWords.count {
+            it.status == WordAlignmentStatus.OMITTED || it.status == WordAlignmentStatus.WRONG_WORD
+        }
+
+    val cautionCount: Int
+        get() = alignedWords.count {
+            it.status == WordAlignmentStatus.NEEDS_ATTENTION
+        }
+
+    val correctWordCount: Int
+        get() = alignedWords.count { it.status == WordAlignmentStatus.RECOGNIZED }
+
     val progressFraction: Float
         get() {
             if (alignedWords.isEmpty()) return 0f
             val completed = alignedWords.count {
-                it.status == WordAlignmentStatus.RECOGNIZED ||
-                    it.status == WordAlignmentStatus.NEEDS_ATTENTION ||
-                    it.status == WordAlignmentStatus.UNCERTAIN
+                it.status != WordAlignmentStatus.PENDING && it.status != WordAlignmentStatus.ACTIVE
             }
             return (completed.toFloat() / alignedWords.size.toFloat()).coerceIn(0f, 1f)
         }
