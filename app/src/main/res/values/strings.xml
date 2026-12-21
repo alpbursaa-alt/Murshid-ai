@@ -1,0 +1,24 @@
+<resources>
+    <string name="app_name">Murshid AI</string>
+    <string name="nav_home">Ana Sayfa</string>
+    <string name="nav_teacher">Canlı Hoca</string>
+    <string name="nav_tajweed">Tecvid</string>
+    <string name="nav_memorize">Ezber</string>
+    <string name="nav_quran">Kur\'an</string>
+    <string name="nav_progress">Gelişim</string>
+    <string name="cd_back">Geri</string>
+    <string name="cd_theme_toggle">Tema Değiştir</string>
+    <string name="cd_play_audio">Sesli Tilaveti Oynat</string>
+    <string name="cd_pause_audio">Tilaveti Duraklat</string>
+    <string name="cd_stop_audio">Tilaveti Durdur</string>
+    <string name="cd_microphone">Mikrofon Etkileşimi</string>
+    <string name="cd_bookmark">Yer İşareti</string>
+    <string name="cd_search">Ara</string>
+    <string name="cd_clear">Temizle</string>
+    <string name="cd_hero_background">İslami geometrik desenli zümrüt başlık</string>
+    <string name="cd_tajweed_banner">Tecvid akademisi tezhip desenli başlık</string>
+    <string name="error_network_generic">Bağlantı kurulamadı. İnternet bağlantınızı kontrol edip tekrar deneyin.</string>
+    <string name="error_audio_playback">Ses dosyası oynatılamadı. Lütfen bağlantınızı kontrol edin.</string>
+    <string name="mic_permission_rationale">Canlı tilavet ekranında ses seviyesi ölçümü ve kayıt altyapısını kullanabilmek için mikrofon izni gereklidir.</string>
+    <string name="mic_permission_grant">İzin Ver</string>
+</resources>

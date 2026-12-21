@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "reciterId": "ar.alafasy",
+  "reciterNameTr": "Mişârî Râşid el-Afâsî",
+  "sourceLabel": "Islamic Network CDN (Al Quran Cloud)",
+  "isTestDataset": true,
+  "items": [
+    {
+      "surahNumber": 1,
+      "ayahNumber": 1,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/1.mp3",
+      "isLocalFile": false,
+      "durationMs": 5980,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 2,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/2.mp3",
+      "isLocalFile": false,
+      "durationMs": 4570,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 3,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/3.mp3",
+      "isLocalFile": false,
+      "durationMs": 3370,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 4,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/4.mp3",
+      "isLocalFile": false,
+      "durationMs": 3760,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 5,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/5.mp3",
+      "isLocalFile": false,
+      "durationMs": 5880,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 6,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/6.mp3",
+      "isLocalFile": false,
+      "durationMs": 4650,
+      "bitrateKbps": 128
+    },
+    {
+      "surahNumber": 1,
+      "ayahNumber": 7,
+      "audioUri": "https://cdn.islamic.network/quran/audio/128/ar.alafasy/7.mp3",
+      "isLocalFile": false,
+      "durationMs": 12950,
+      "bitrateKbps": 128
+    }
+  ]
+}

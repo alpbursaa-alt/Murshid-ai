@@ -1,0 +1,171 @@
+package com.example.ui.screens.settings
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.domain.model.AppPreferences
+import com.example.domain.model.ThemeMode
+import com.example.domain.repository.SettingsRepository
+import com.example.ui.components.ManuscriptDivider
+import com.example.ui.theme.arabicTermTextStyle
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class SettingsViewModel(
+    private val settingsRepository: SettingsRepository
+) : ViewModel() {
+    val preferences: StateFlow<AppPreferences> = settingsRepository.preferences
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences())
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { settingsRepository.setThemeMode(mode) }
+    }
+
+    fun setShowTranslation(show: Boolean) {
+        viewModelScope.launch { settingsRepository.setShowTurkishTranslation(show) }
+    }
+
+    fun setArabicFontSize(sizeSp: Float) {
+        viewModelScope.launch { settingsRepository.setArabicFontSizeSp(sizeSp) }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MurshidSettingsSheet(
+    preferences: AppPreferences,
+    onDismiss: () -> Unit,
+    onThemeModeChange: (ThemeMode) -> Unit,
+    onShowTranslationChange: (Boolean) -> Unit,
+    onArabicFontSizeChange: (Float) -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+                .padding(bottom = 32.dp)
+        ) {
+            Text(
+                text = "Görünüm ve Okuma Ayarları",
+                style = MaterialTheme.typography.headlineMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Tema, Türkçe meâl ve Arapça mushaf yazı boyutunu özelleştirin.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(20.dp))
+            Text(
+                text = "Tema Seçimi",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ThemeMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = preferences.themeMode == mode,
+                        onClick = { onThemeModeChange(mode) },
+                        label = { Text(mode.labelTr) },
+                        modifier = Modifier.testTag("theme_chip_${mode.name.lowercase()}")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            ManuscriptDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Türkçe Meâl Göster",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Diyanet İşleri Başkanlığı meâli isteğe bağlı gösterilir.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = preferences.showTurkishTranslation,
+                    onCheckedChange = onShowTranslationChange,
+                    modifier = Modifier.testTag("toggle_translation_switch")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(20.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Arapça Yazı Boyutu",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "${preferences.arabicFontSizeSp.toInt()} sp",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Slider(
+                value = preferences.arabicFontSizeSp,
+                onValueChange = onArabicFontSizeChange,
+                valueRange = 20f..42f,
+                modifier = Modifier.testTag("arabic_font_slider")
+            )
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                Text(
+                    text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
+                    style = arabicTermTextStyle(preferences.arabicFontSizeSp.coerceAtMost(36f)),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                )
+            }
+        }
+    }
+}

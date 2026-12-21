@@ -1,0 +1,13 @@
+package com.example.domain.repository
+
+import com.example.domain.model.AppPreferences
+import com.example.domain.model.ThemeMode
+import kotlinx.coroutines.flow.Flow
+
+interface SettingsRepository {
+    val preferences: Flow<AppPreferences>
+    suspend fun setThemeMode(mode: ThemeMode)
+    suspend fun setShowTurkishTranslation(show: Boolean)
+    suspend fun setArabicFontSizeSp(sizeSp: Float)
+    suspend fun updateLastRead(surahNumber: Int, ayahNumber: Int, surahNameTurkish: String)
+}

@@ -1,0 +1,141 @@
+package com.example.ui.screens.teacher
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.domain.engine.AudioPlaybackState
+import com.example.domain.engine.ReferenceAudioPlayer
+import com.example.domain.model.AnalysisMode
+import com.example.domain.model.LiveRecitationSessionSnapshot
+import com.example.domain.model.RecitationFinding
+import com.example.domain.repository.LiveRecitationRepository
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class LiveTeacherViewModel(
+    private val liveRecitationRepository: LiveRecitationRepository,
+    private val referenceAudioPlayer: ReferenceAudioPlayer
+) : ViewModel() {
+
+    val session: StateFlow<LiveRecitationSessionSnapshot> = liveRecitationRepository.session
+    val playbackState: StateFlow<AudioPlaybackState> = referenceAudioPlayer.playbackState
+
+    private val _noticeMessageTr = MutableStateFlow<String?>(null)
+    val noticeMessageTr: StateFlow<String?> = _noticeMessageTr.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            liveRecitationRepository.loadAlFatihaRange(startAyah = 1, endAyah = 7)
+        }
+    }
+
+    fun selectAyahRange(startAyah: Int, endAyah: Int) {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.stopSession(logPracticeIfEligible = false)
+        viewModelScope.launch {
+            liveRecitationRepository.loadAlFatihaRange(startAyah = startAyah, endAyah = endAyah)
+        }
+    }
+
+    fun setAnalysisMode(mode: AnalysisMode) {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.setAnalysisMode(mode)
+    }
+
+    fun startSession() {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.startSession()
+    }
+
+    fun pauseSession() {
+        liveRecitationRepository.pauseSession()
+    }
+
+    fun resumeSession() {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.resumeSession()
+    }
+
+    fun stopSession() {
+        liveRecitationRepository.stopSession(logPracticeIfEligible = true)
+    }
+
+    fun stopCaptureOnLeave() {
+        val state = session.value.sessionState
+        if (state.isActiveCapture || state == com.example.domain.model.RecitationSessionState.Paused) {
+            liveRecitationRepository.stopSession(logPracticeIfEligible = true)
+        }
+    }
+
+    fun selectAyah(ayahNumber: Int) {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.selectAyahInRange(ayahNumber)
+    }
+
+    fun nextAyah() {
+        val snap = session.value
+        val next = snap.selectedAyahs.getOrNull(snap.currentAyahIndex + 1) ?: return
+        selectAyah(next.numberInSurah)
+    }
+
+    fun previousAyah() {
+        val snap = session.value
+        val prev = snap.selectedAyahs.getOrNull(snap.currentAyahIndex - 1) ?: return
+        selectAyah(prev.numberInSurah)
+    }
+
+    fun repeatAyah(ayahNumber: Int) {
+        referenceAudioPlayer.stop()
+        liveRecitationRepository.startRepeatAyah(ayahNumber)
+        _noticeMessageTr.value = "Fâtiha $ayahNumber. ayet tekrar moduna alındı. Başlat'a basıp okuyabilirsiniz."
+    }
+
+    fun exitRepeatMode() {
+        liveRecitationRepository.stopRepeatMode()
+    }
+
+    fun playReferenceAudio(surahNumber: Int? = null, ayahNumber: Int? = null) {
+        val snap = session.value
+        val targetSurah = surahNumber ?: snap.currentAyah?.surahNumber ?: return
+        val targetAyah = ayahNumber ?: snap.currentAyah?.numberInSurah ?: return
+        val ayahGlobal = snap.allAvailableAyahs
+            .firstOrNull { it.surahNumber == targetSurah && it.numberInSurah == targetAyah }
+            ?.globalNumber ?: (targetSurah * 1000 + targetAyah)
+
+        viewModelScope.launch {
+            val ref = liveRecitationRepository.resolveReferenceAudio(targetSurah, targetAyah)
+            if (ref == null || ref.audioUri.isBlank()) {
+                _noticeMessageTr.value = "Bu ayet için doğrulanmış referans ses bağlantısı bulunamadı."
+                return@launch
+            }
+            referenceAudioPlayer.playAyah(
+                ayahGlobalNumber = ayahGlobal,
+                surahNumber = targetSurah,
+                ayahNumber = targetAyah,
+                url = ref.audioUri
+            )
+        }
+    }
+
+    fun askTeacherGuidance(questionTr: String? = null, finding: RecitationFinding? = null) {
+        liveRecitationRepository.requestTeacherGuidance(
+            questionTr = questionTr,
+            finding = finding
+        )
+    }
+
+    fun clearNotice() {
+        _noticeMessageTr.value = null
+    }
+
+    fun clearError() {
+        liveRecitationRepository.clearError()
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        liveRecitationRepository.release()
+        referenceAudioPlayer.stop()
+    }
+}

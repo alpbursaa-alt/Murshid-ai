@@ -1,0 +1,6 @@
+{
+  "name": "Murshid AI",
+  "description": "Kur'an-ı Kerim tilaveti, tecvid eğitimi ve hafızlık takibi için Türkçe mobil öğrenme uygulaması.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

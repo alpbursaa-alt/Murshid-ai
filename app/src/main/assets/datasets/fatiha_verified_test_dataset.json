@@ -1,0 +1,93 @@
+{
+  "schemaVersion": 1,
+  "datasetId": "fatiha_uthmani_test_v1",
+  "datasetLabelTr": "Fâtiha Test Veri Seti (Tam Kur'an Değildir)",
+  "sourceName": "Tenzîl / Al-Quran Cloud (quran-uthmani, tr.diyanet)",
+  "isTestDataset": true,
+  "isVerifiedSource": true,
+  "notesTr": "Bu dosya yalnızca mimari doğrulama ve prototip testi için Fâtiha suresini (7 ayet, 29 kelime) içerir. 114 sure / 6236 ayetlik tam Kur'an veritabanı değildir.",
+  "surahs": [
+    {
+      "number": 1,
+      "nameArabic": "سُورَةُ ٱلْفَاتِحَةِ",
+      "nameTurkish": "Fâtiha",
+      "nameTransliteration": "Al-Faatiha",
+      "meaningTurkish": "Açılış",
+      "revelationType": "Meccan",
+      "ayahCount": 7,
+      "startJuz": 1,
+      "ayahs": [
+        {
+          "globalNumber": 1,
+          "numberInSurah": 1,
+          "textArabicUthmani": "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
+          "translationTurkish": "Rahmân ve Rahîm olan Allah'ın adıyla.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 2,
+          "numberInSurah": 2,
+          "textArabicUthmani": "ٱلْحَمْدُ لِلَّهِ رَبِّ ٱلْعَٰلَمِينَ",
+          "translationTurkish": "Hamd, âlemlerin Rabbi olan Allah'a mahsustur.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 3,
+          "numberInSurah": 3,
+          "textArabicUthmani": "ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
+          "translationTurkish": "O, Rahmân'dır ve Rahîm'dir.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 4,
+          "numberInSurah": 4,
+          "textArabicUthmani": "مَٰلِكِ يَوْمِ ٱلدِّينِ",
+          "translationTurkish": "Ceza gününün malikidir.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 5,
+          "numberInSurah": 5,
+          "textArabicUthmani": "إِيَّاكَ نَعْبُدُ وَإِيَّاكَ نَسْتَعِينُ",
+          "translationTurkish": "(Rabbimiz!) Ancak sana kulluk eder ve yalnız senden yardım dileriz.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 6,
+          "numberInSurah": 6,
+          "textArabicUthmani": "ٱهْدِنَا ٱلصِّرَٰطَ ٱلْمُسْتَقِيمَ",
+          "translationTurkish": "Bizi doğru yola ilet;",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        },
+        {
+          "globalNumber": 7,
+          "numberInSurah": 7,
+          "textArabicUthmani": "صِرَٰطَ ٱلَّذِينَ أَنْعَمْتَ عَلَيْهِمْ غَيْرِ ٱلْمَغْضُوبِ عَلَيْهِمْ وَلَا ٱلضَّآلِّينَ",
+          "translationTurkish": "Kendilerine nimet verdiklerinin yoluna; gazaba uğrayanların ve sapmışların yoluna değil.",
+          "juz": 1,
+          "hizbQuarter": 1,
+          "hizbNumber": 1,
+          "page": 1
+        }
+      ]
+    }
+  ]
+}
