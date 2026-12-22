@@ -62,8 +62,12 @@ class LocalQuranWordTracker(
         transcriptArabic: String,
         isFinal: Boolean,
         words: List<AlignedQuranWord>,
-        timestampSeconds: Int
+        timestampSeconds: Int,
+        sourceLabelOverrideTr: String? = null,
+        softenToCautionGlobalIndices: Set<Int> = emptySet(),
+        confirmedByBothModels: Boolean = false
     ): TrackingUpdate {
+        val activeSourceLabel = sourceLabelOverrideTr ?: sourceLabelTr
         if (words.isEmpty()) {
             return TrackingUpdate(words, -1, 1, emptyList(), 0, null, false)
         }
@@ -149,7 +153,8 @@ class LocalQuranWordTracker(
                                 word = currentWord,
                                 spokenArabic = spokenRaw,
                                 match = makhrajDiff,
-                                timestampSeconds = timestampSeconds
+                                timestampSeconds = timestampSeconds,
+                                sourceLabelOverrideTr = activeSourceLabel
                             )
                         )
                     }
@@ -163,7 +168,8 @@ class LocalQuranWordTracker(
                                 word = currentWord,
                                 spokenArabic = spokenRaw,
                                 harakatDetailTr = harakatDiff,
-                                timestampSeconds = timestampSeconds
+                                timestampSeconds = timestampSeconds,
+                                sourceLabelOverrideTr = activeSourceLabel
                             )
                         )
                     }
@@ -204,7 +210,9 @@ class LocalQuranWordTracker(
                     findings.add(
                         buildOmittedFinding(
                             word = skipped,
-                            timestampSeconds = timestampSeconds
+                            timestampSeconds = timestampSeconds,
+                            sourceLabelOverrideTr = activeSourceLabel,
+                            confirmedByBothModels = confirmedByBothModels
                         )
                     )
                 }
@@ -220,12 +228,17 @@ class LocalQuranWordTracker(
                 continue
             }
 
-            // 4) No exact match or lookahead jump => check makharij phonetic proximity before marking wrong!
+            // 4) No exact match or lookahead jump => check makharij phonetic proximity and referee disagreement!
             // During partial hypotheses only flag definitively on final or clearly different token
             val phoneticMatch = ArabicPhoneticMatcher.match(currentWord.textArabicUthmani, spokenRaw)
             val isMakhrajSwap = phoneticMatch.similarity >= 0.72f && phoneticMatch.makhrajTipTr != null
-            val isClose = isMakhrajSwap || directSim >= closePronunciationThreshold
-            val status = if (isClose) WordAlignmentStatus.NEEDS_ATTENTION else WordAlignmentStatus.WRONG_WORD
+            val isSoftenedByReferee = currentWord.globalIndex in softenToCautionGlobalIndices
+            val isClose = isMakhrajSwap || isSoftenedByReferee || directSim >= closePronunciationThreshold
+            val status = when {
+                isSoftenedByReferee && !isMakhrajSwap -> WordAlignmentStatus.NEEDS_ATTENTION
+                isClose -> WordAlignmentStatus.NEEDS_ATTENTION
+                else -> WordAlignmentStatus.WRONG_WORD
+            }
             if (isFinal || !isClose) {
                 mutableWords[cursorGlobalIndex] = currentWord.copy(
                     status = status,
@@ -237,14 +250,18 @@ class LocalQuranWordTracker(
                             word = currentWord,
                             spokenArabic = spokenRaw,
                             match = phoneticMatch,
-                            timestampSeconds = timestampSeconds
+                            timestampSeconds = timestampSeconds,
+                            sourceLabelOverrideTr = activeSourceLabel
                         )
                     } else {
                         buildMismatchFinding(
                             word = currentWord,
                             spokenArabic = spokenRaw,
                             isClosePronunciation = isClose,
-                            timestampSeconds = timestampSeconds
+                            timestampSeconds = timestampSeconds,
+                            sourceLabelOverrideTr = activeSourceLabel,
+                            softenedByDisagreement = isSoftenedByReferee,
+                            confirmedByBothModels = confirmedByBothModels
                         )
                     }
                 )
@@ -330,7 +347,9 @@ class LocalQuranWordTracker(
 
     private fun buildOmittedFinding(
         word: AlignedQuranWord,
-        timestampSeconds: Int
+        timestampSeconds: Int,
+        sourceLabelOverrideTr: String = sourceLabelTr,
+        confirmedByBothModels: Boolean = false
     ): RecitationFinding {
         val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
         return RecitationFinding(
@@ -343,7 +362,7 @@ class LocalQuranWordTracker(
             expectedWordArabic = word.textArabicUthmani,
             heardWordArabic = null,
             category = FindingCategory.CONFIRMED_TEXTUAL_MISTAKE,
-            confidenceLabelTr = "Yerel Kelime Eşleşme",
+            confidenceLabelTr = if (confirmedByBothModels) "Çift Model Teyidi • Atlama" else "Yerel Kelime Eşleşme",
             titleTr = "Atlanan Kelime (${word.ayahNumber}:${word.wordIndexInAyah})",
             explanationTr = "Bu kelime okuma sırasında atlandı. Sonraki kelimeden takip devam etti.",
             correctionTipTr = buildString {
@@ -351,7 +370,7 @@ class LocalQuranWordTracker(
                 tajweedHint?.let { append(" (${it.second})") }
             },
             ruleNameTr = tajweedHint?.first,
-            sourceLabelTr = sourceLabelTr,
+            sourceLabelTr = sourceLabelOverrideTr,
             isMockData = false
         )
     }
@@ -360,7 +379,8 @@ class LocalQuranWordTracker(
         word: AlignedQuranWord,
         spokenArabic: String,
         harakatDetailTr: String,
-        timestampSeconds: Int
+        timestampSeconds: Int,
+        sourceLabelOverrideTr: String = sourceLabelTr
     ): RecitationFinding {
         val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
         return RecitationFinding(
@@ -381,7 +401,7 @@ class LocalQuranWordTracker(
                 tajweedHint?.let { append(" (${it.second})") }
             },
             ruleNameTr = tajweedHint?.first ?: "Hareke Uyumu",
-            sourceLabelTr = sourceLabelTr,
+            sourceLabelTr = sourceLabelOverrideTr,
             isMockData = false
         )
     }
@@ -390,7 +410,8 @@ class LocalQuranWordTracker(
         word: AlignedQuranWord,
         spokenArabic: String,
         match: PhoneticMatchResult,
-        timestampSeconds: Int
+        timestampSeconds: Int,
+        sourceLabelOverrideTr: String = sourceLabelTr
     ): RecitationFinding {
         val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
         val pairLabel = if (match.expectedChar != null && match.heardChar != null) {
@@ -417,7 +438,7 @@ class LocalQuranWordTracker(
                 tajweedHint?.let { append(" (${it.second})") }
             },
             ruleNameTr = "Mahreç • $pairLabel",
-            sourceLabelTr = sourceLabelTr,
+            sourceLabelTr = sourceLabelOverrideTr,
             isMockData = false
         )
     }
@@ -426,13 +447,16 @@ class LocalQuranWordTracker(
         word: AlignedQuranWord,
         spokenArabic: String,
         isClosePronunciation: Boolean,
-        timestampSeconds: Int
+        timestampSeconds: Int,
+        sourceLabelOverrideTr: String = sourceLabelTr,
+        softenedByDisagreement: Boolean = false,
+        confirmedByBothModels: Boolean = false
     ): RecitationFinding {
         val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
-        val category = if (isClosePronunciation) {
-            FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE
-        } else {
-            FindingCategory.CONFIRMED_TEXTUAL_MISTAKE
+        val category = when {
+            softenedByDisagreement -> FindingCategory.UNCERTAIN_AUDIO
+            isClosePronunciation -> FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE
+            else -> FindingCategory.CONFIRMED_TEXTUAL_MISTAKE
         }
         return RecitationFinding(
             id = "nn_mis_${word.ayahNumber}_${word.wordIndexInAyah}_${UUID.randomUUID().toString().take(5)}",
@@ -444,23 +468,32 @@ class LocalQuranWordTracker(
             expectedWordArabic = word.textArabicUthmani,
             heardWordArabic = spokenArabic,
             category = category,
-            confidenceLabelTr = if (isClosePronunciation) "Sinir Ağı • Yakın Telaffuz" else "Sinir Ağı • Kelime Eşleşme",
-            titleTr = if (isClosePronunciation) {
-                "Kelime Telaffuzunu Kontrol Edin"
-            } else {
-                "Farklı Kelime Okundu"
+            confidenceLabelTr = when {
+                softenedByDisagreement -> "Hakemler Kararsız • Kontrol"
+                confirmedByBothModels -> "Çift Model Hata Teyidi"
+                isClosePronunciation -> "Sinir Ağı • Yakın Telaffuz"
+                else -> "Sinir Ağı • Kelime Eşleşme"
             },
-            explanationTr = if (isClosePronunciation) {
-                "Duyulan '$spokenArabic' kelimesi beklenen '${word.textArabicUthmani}' kelimesine benziyor ancak tam eşleşmedi."
-            } else {
-                "Beklenen kelime '${word.textArabicUthmani}' iken kayıtta '$spokenArabic' algılandı."
+            titleTr = when {
+                softenedByDisagreement -> "Kontrol Önerisi (Modeller Farklı Duydu)"
+                isClosePronunciation -> "Kelime Telaffuzunu Kontrol Edin"
+                confirmedByBothModels -> "Farklı Kelime Okundu (Çift Teyit)"
+                else -> "Farklı Kelime Okundu"
+            },
+            explanationTr = when {
+                softenedByDisagreement ->
+                    "Tilawi ve Whisper modelleri bu kelimede farklı sonuç üretti (beklenen '${word.textArabicUthmani}', duyulan '$spokenArabic'). Kesin hata sayılmadı."
+                isClosePronunciation ->
+                    "Duyulan '$spokenArabic' kelimesi beklenen '${word.textArabicUthmani}' kelimesine benziyor ancak tam eşleşmedi."
+                else ->
+                    "Beklenen kelime '${word.textArabicUthmani}' iken kayıtta '$spokenArabic' algılandı."
             },
             correctionTipTr = buildString {
                 append("Kâriyi dinleyerek '${word.textArabicUthmani}' kelimesini yavaşça tekrar okuyun; doğru okursanız otomatik yeşile döner.")
                 tajweedHint?.let { append(" (${it.second})") }
             },
             ruleNameTr = tajweedHint?.first,
-            sourceLabelTr = sourceLabelTr,
+            sourceLabelTr = sourceLabelOverrideTr,
             isMockData = false
         )
     }

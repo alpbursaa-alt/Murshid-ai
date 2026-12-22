@@ -1,5 +1,6 @@
 package com.example.domain.repository
 
+import com.example.data.engine.FastConformerModelState
 import com.example.data.engine.WhisperModelState
 import com.example.domain.model.LiveRecitationSessionSnapshot
 import com.example.domain.model.RecitationCaptureMode
@@ -10,11 +11,17 @@ import kotlinx.coroutines.flow.StateFlow
 interface LiveRecitationRepository {
     val session: StateFlow<LiveRecitationSessionSnapshot>
     val whisperModelState: StateFlow<WhisperModelState>
+    val fastConformerModelState: StateFlow<FastConformerModelState>
 
     fun downloadWhisperModel()
     fun cancelWhisperModelDownload()
     fun deleteWhisperModel()
     fun refreshWhisperModelStatus()
+
+    fun downloadFastConformerModel()
+    fun cancelFastConformerModelDownload()
+    fun deleteFastConformerModel()
+    fun downloadBothModels()
 
     suspend fun loadSurahRange(
         surahNumber: Int = 1,

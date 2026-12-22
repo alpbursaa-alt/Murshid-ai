@@ -389,6 +389,7 @@ internal fun AlignedAyahDisplayCard(
     lastResultWasClear: Boolean,
     lastResultSummaryTr: String?,
     modelNameUsed: String?,
+    refereeSummaryTr: String? = null,
     isPlayingReference: Boolean,
     isRepeatingThisAyah: Boolean,
     onWordTapped: (AlignedQuranWord) -> Unit,
@@ -595,6 +596,24 @@ internal fun AlignedAyahDisplayCard(
                             color = extended.statusActiveText
                         )
                     }
+                }
+            }
+
+            // Referee Verdict Telemetry Pill
+            if (!refereeSummaryTr.isNullOrBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = extended.goldSubtleBg.copy(alpha = 0.72f),
+                    border = BorderStroke(0.6.dp, extended.goldAccent.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = refereeSummaryTr,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
 

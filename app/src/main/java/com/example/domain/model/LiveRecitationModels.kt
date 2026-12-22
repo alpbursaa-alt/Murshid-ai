@@ -17,6 +17,13 @@ enum class RecitationCaptureMode(
     )
 }
 
+enum class ActiveEngineMode(val labelTr: String, val badgeTr: String) {
+    NONE("Model Kurulumu Gerekli", "Model Yok"),
+    WHISPER_ONLY("Whisper Base Kur’an", "Tek Model • Whisper"),
+    FASTCONFORMER_ONLY("Tilawi FastConformer", "Tek Model • Tilawi"),
+    DUAL_REFEREE("Hakem Modu (Tilawi + Whisper)", "Çift Model Hakem")
+}
+
 sealed class RecitationSessionState(
     val labelTr: String,
     val isActiveCapture: Boolean
@@ -198,6 +205,9 @@ data class LiveRecitationSessionSnapshot(
     val lastResultSummaryTr: String? = null,
     val lastResultWasClear: Boolean = false,
     val analyzedByModelName: String? = null,
+    val activeEngineMode: ActiveEngineMode = ActiveEngineMode.NONE,
+    val refereeSummaryTr: String? = null,
+    val lastFastConfidencePercent: Int? = null,
     val lastFailedSegment: AudioSegment? = null,
     val lastErrorMessageTr: String? = null,
     val isRepeatingPassage: Boolean = false,

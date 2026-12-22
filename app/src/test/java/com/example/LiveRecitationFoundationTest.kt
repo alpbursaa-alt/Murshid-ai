@@ -4,15 +4,22 @@ import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.ArabicPhoneticMatcher
 import com.example.data.engine.ArabicQuranNormalizer
 import com.example.data.engine.AudioPreprocessor
+import com.example.data.engine.FastConformerCtcDecoder
+import com.example.data.engine.FastConformerModelManager
+import com.example.data.engine.FastConformerModelState
+import com.example.data.engine.FastConformerTranscriptionResult
 import com.example.data.engine.LocalQuranWordTracker
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PcmToWavConverter
+import com.example.data.engine.RecitationRefereeEngine
+import com.example.data.engine.RefereeVerdict
 import com.example.data.engine.VadSegmentDecider
 import com.example.data.engine.WhisperBpeTokenizer
 import com.example.data.engine.WhisperMelSpectrogramExtractor
 import com.example.data.engine.WhisperModelManager
 import com.example.data.engine.WhisperModelState
 import com.example.data.engine.WhisperOnnxEngine
+import com.example.data.engine.WhisperTranscriptionResult
 import com.example.data.engine.WordAssessmentMerger
 import com.example.data.repository.LiveRecitationRepositoryImpl
 import com.example.domain.engine.ReferenceRecitationProvider
@@ -518,6 +525,122 @@ class LiveRecitationFoundationTest {
         assertEquals(FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE, longRes.newFindings.first().category)
         assertTrue(longRes.newFindings.first().titleTr.contains("Mahreç"))
         assertTrue(longRes.newFindings.first().correctionTipTr.contains("ص"))
+    }
+
+    @Test
+    fun fastConformerModelManager_andCtcDecoder_parseArrayAndObjectVocabsAndScoreConfidence() {
+        assertEquals(2, FastConformerModelManager.MODEL_FILE_SPECS.size)
+        val dl = FastConformerModelState.Downloading(
+            downloadedBytes = 46_000_000L,
+            totalBytes = 92_000_000L,
+            currentFileLabelTr = "FastConformer Akustik Model",
+            fileIndex = 1,
+            fileCount = 2
+        )
+        assertEquals(0.5f, dl.progressFraction, 0.001f)
+
+        // Array vocab with SentencePiece space prefix (U+2581) and blank at index 3
+        val arrayVocab = """["▁بسم", "▁الله", "<unk>", "<blk>"]"""
+        val decoder = FastConformerCtcDecoder.fromJsonString(arrayVocab)
+        assertEquals(3, decoder.blankId)
+
+        // 5 frames: [0, 0 (repeat collapsed), 3 (blank), 1, 3 (blank)]
+        val vocabSize = 4
+        val logProbs = FloatArray(5 * vocabSize) { -8.0f }
+        // frame 0: token 0 with logProb -0.1 (~0.905)
+        logProbs[0 * vocabSize + 0] = -0.1f
+        // frame 1: repeated token 0 (must collapse)
+        logProbs[1 * vocabSize + 0] = -0.05f
+        // frame 2: blank (3)
+        logProbs[2 * vocabSize + 3] = -0.01f
+        // frame 3: token 1 with logProb -0.5 (~0.606)
+        logProbs[3 * vocabSize + 1] = -0.5f
+        // frame 4: blank (3)
+        logProbs[4 * vocabSize + 3] = -0.01f
+
+        val decoded = decoder.decodeGreedyWithConfidence(logProbs, numFrames = 5, vocabSize = vocabSize)
+        assertEquals("بسم الله", decoded.textArabic)
+        assertEquals(2, decoded.emittedTokenCount)
+        assertEquals(2, decoded.wordConfidences.size)
+        assertTrue(decoded.wordConfidences[0].confidence > 0.85f)
+        assertTrue(decoded.wordConfidences[1].confidence in 0.55f..0.65f)
+        assertTrue(decoded.meanConfidence in 0.70f..0.80f)
+
+        // Object vocab (piece -> id)
+        val objVocab = """{"▁قل": 0, "▁هو": 1, "<blk>": 2}"""
+        val objDecoder = FastConformerCtcDecoder.fromJsonString(objVocab)
+        assertEquals(2, objDecoder.blankId)
+    }
+
+    @Test
+    fun recitationRefereeEngine_handlesCascadeSummoningAndDualModelArbitration() {
+        val referee = RecitationRefereeEngine()
+        val expected = listOf(
+            AlignedQuranWord(0, 1, 1, 1, "بِسْمِ", status = WordAlignmentStatus.ACTIVE),
+            AlignedQuranWord(1, 1, 1, 2, "ٱللَّهِ", status = WordAlignmentStatus.PENDING),
+            AlignedQuranWord(2, 1, 1, 3, "ٱلرَّحْمَٰنِ", status = WordAlignmentStatus.PENDING),
+            AlignedQuranWord(3, 1, 1, 4, "ٱلرَّحِيمِ", status = WordAlignmentStatus.PENDING)
+        )
+
+        // 1. High-conf full FastConformer match skips Whisper
+        val fastHigh = FastConformerTranscriptionResult(
+            textArabic = "بسم الله الرحمن الرحيم",
+            meanConfidence = 0.94f,
+            minTokenConfidence = 0.88f,
+            wordConfidences = emptyList(),
+            latencyMs = 110L,
+            frameCount = 40
+        )
+        assertFalse(referee.shouldSummonWhisperReferee(fastHigh, expected))
+
+        // 2. Low-conf or mismatch summons Whisper
+        val fastLow = fastHigh.copy(meanConfidence = 0.68f)
+        assertTrue(referee.shouldSummonWhisperReferee(fastLow, expected))
+        val fastMismatch = fastHigh.copy(textArabic = "بسم الله الغفور الرحيم")
+        assertTrue(referee.shouldSummonWhisperReferee(fastMismatch, expected))
+
+        // 3. AGREED_CORRECT prefers Whisper vocalized text
+        val whisperCorrect = WhisperTranscriptionResult(
+            textArabic = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
+            latencyMs = 620L,
+            tokenCount = 12
+        )
+        val agreed = referee.arbitrateDual(expected, fastHigh, whisperCorrect)
+        assertEquals(RefereeVerdict.AGREED_CORRECT, agreed.verdict)
+        assertEquals(whisperCorrect.textArabic, agreed.selectedTranscriptArabic)
+        assertFalse(agreed.confirmedByBothModels)
+
+        // 4. DISAGREEMENT_WHISPER_OK suppresses false positive when Whisper hears expected ayah
+        val whisperCorrected = referee.arbitrateDual(expected, fastMismatch, whisperCorrect)
+        assertEquals(RefereeVerdict.DISAGREEMENT_WHISPER_OK, whisperCorrected.verdict)
+        assertFalse(whisperCorrected.confirmedByBothModels)
+
+        // 5. AGREED_MISTAKE when both models hear the same wrong word
+        val whisperSameWrong = WhisperTranscriptionResult("بسم الله الغفور الرحيم", 640L, 10)
+        val confirmedErr = referee.arbitrateDual(expected, fastMismatch, whisperSameWrong)
+        assertEquals(RefereeVerdict.AGREED_MISTAKE, confirmedErr.verdict)
+        assertTrue(confirmedErr.confirmedByBothModels)
+
+        // 6. DISAGREEMENT_UNCERTAIN softens disagreed word to amber caution
+        val fastOther = fastHigh.copy(textArabic = "بسم الله الكريم الرحيم", meanConfidence = 0.55f)
+        val whisperOther = WhisperTranscriptionResult("بسم الله الشكور الرحيم", 600L, 10)
+        val uncertain = referee.arbitrateDual(expected, fastOther, whisperOther)
+        assertEquals(RefereeVerdict.DISAGREEMENT_UNCERTAIN, uncertain.verdict)
+        assertTrue(uncertain.softenToCautionGlobalIndices.contains(2))
+
+        // Verify LocalQuranWordTracker softens disagreed index to NEEDS_ATTENTION (UNCERTAIN_AUDIO) instead of red WRONG_WORD
+        val tracker = LocalQuranWordTracker()
+        val tracked = tracker.processTranscript(
+            utteranceId = 9,
+            transcriptArabic = uncertain.selectedTranscriptArabic,
+            isFinal = true,
+            words = expected,
+            timestampSeconds = 4,
+            sourceLabelOverrideTr = uncertain.sourceLabelTr,
+            softenToCautionGlobalIndices = uncertain.softenToCautionGlobalIndices
+        )
+        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, tracked.updatedWords[2].status)
+        assertEquals(FindingCategory.UNCERTAIN_AUDIO, tracked.newFindings.first().category)
     }
 
     private fun encodeGpt2Bytes(bytes: ByteArray): String {

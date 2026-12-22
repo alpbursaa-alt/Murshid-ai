@@ -1,7 +1,13 @@
 package com.example.data.repository
 
 import com.example.data.engine.AndroidStreamingAudioRecorder
+import com.example.data.engine.FastConformerModelManager
+import com.example.data.engine.FastConformerModelState
+import com.example.data.engine.FastConformerOnnxEngine
 import com.example.data.engine.LocalQuranWordTracker
+import com.example.data.engine.RecitationRefereeEngine
+import com.example.data.engine.RefereeDecision
+import com.example.data.engine.RefereeVerdict
 import com.example.data.engine.StreamingRecorderState
 import com.example.data.engine.WhisperModelManager
 import com.example.data.engine.WhisperModelState
@@ -12,6 +18,7 @@ import com.example.domain.engine.AITeacherConversationEngine
 import com.example.domain.engine.ReferenceRecitationProvider
 import com.example.domain.engine.TeacherGuidanceRequest
 import com.example.domain.engine.TeacherStreamEvent
+import com.example.domain.model.ActiveEngineMode
 import com.example.domain.model.AlignedQuranWord
 import com.example.domain.model.AudioSegment
 import com.example.domain.model.Ayah
@@ -41,15 +48,13 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 100% offline, zero-cloud Live Quran Teacher repository powered by:
- * - Direct AudioRecord 16 kHz mono PCM16 capture (no flaky Android SpeechRecognizer!)
- * - Quantized Apache-2.0 tarteel-ai/whisper-base-ar-quran running via Microsoft ONNX Runtime
- * - 3-tier LocalQuranWordTracker (Recognized / Omitted / Wrong Word / Harakat Warning + Self-Correction)
- *
- * Guarantees clear, explicit session states (never silently resets to Idle on failure).
+ * 100% offline, zero-cloud Live Quran Teacher repository powered by a Cascade Ensemble ("Hakem Sistemi"):
+ * - Primary fast acoustic tracker: Tilawi FastConformer (ONNX CTC, CC-BY-4.0, ~88 MB)
+ * - Secondary verification referee: Whisper Base Kur'an (ONNX INT8 seq2seq, Apache-2.0, ~106 MB)
+ * - Supports Dual Referee Mode (both ready), FastConformer-Only, or Whisper-Only seamlessly.
+ * - Direct AudioRecord 16 kHz mono PCM16 capture + DSP preprocessing + Makharij phonetic matcher.
  */
 class LiveRecitationRepositoryImpl(
     private val quranRepository: QuranRepository,
@@ -59,19 +64,28 @@ class LiveRecitationRepositoryImpl(
     private val whisperOnnxEngine: WhisperOnnxEngine,
     private val referenceRecitationProvider: ReferenceRecitationProvider,
     private val guidanceEngine: AITeacherConversationEngine,
-    private val wordTracker: LocalQuranWordTracker = LocalQuranWordTracker()
+    private val wordTracker: LocalQuranWordTracker = LocalQuranWordTracker(),
+    private val fastConformerModelManager: FastConformerModelManager? = null,
+    private val fastConformerOnnxEngine: FastConformerOnnxEngine? = null,
+    private val refereeEngine: RecitationRefereeEngine = RecitationRefereeEngine()
 ) : LiveRecitationRepository {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    private val _fallbackFastState = MutableStateFlow<FastConformerModelState>(
+        FastConformerModelState.NotDownloaded()
+    )
+
     private val _session = MutableStateFlow(
         LiveRecitationSessionSnapshot(
-            connectionStatusTr = "Hazır • Whisper Base Kur’an (Çevrimdışı Sinir Ağı)",
+            connectionStatusTr = "Hazır • Çevrimdışı Sinir Ağı Hakem Sistemi",
             analyzedByModelName = WhisperModelManager.MODEL_DISPLAY_NAME_TR
         )
     )
     override val session: StateFlow<LiveRecitationSessionSnapshot> = _session.asStateFlow()
     override val whisperModelState: StateFlow<WhisperModelState> = whisperModelManager.state
+    override val fastConformerModelState: StateFlow<FastConformerModelState> =
+        fastConformerModelManager?.state ?: _fallbackFastState.asStateFlow()
 
     private var telemetryJob: Job? = null
     private var recorderStateJob: Job? = null
@@ -102,28 +116,93 @@ class LiveRecitationRepositoryImpl(
     override fun deleteWhisperModel() {
         stopSession(logPracticeIfEligible = false)
         whisperModelManager.deleteModel()
+        updateActiveEngineModeSnapshot()
     }
 
     override fun refreshWhisperModelStatus() {
         whisperModelManager.refreshStatus()
+        fastConformerModelManager?.refreshStatus()
+        updateActiveEngineModeSnapshot()
+    }
+
+    override fun downloadFastConformerModel() {
+        clearError()
+        fastConformerModelManager?.downloadModel()
+    }
+
+    override fun cancelFastConformerModelDownload() {
+        fastConformerModelManager?.cancelDownload()
+    }
+
+    override fun deleteFastConformerModel() {
+        stopSession(logPracticeIfEligible = false)
+        fastConformerModelManager?.deleteModel()
+        updateActiveEngineModeSnapshot()
+    }
+
+    override fun downloadBothModels() {
+        clearError()
+        if (fastConformerModelManager != null && fastConformerModelManager.getModelFiles() == null) {
+            fastConformerModelManager.downloadModel()
+        }
+        if (whisperModelManager.getModelFiles() == null) {
+            whisperModelManager.downloadModel()
+        }
+    }
+
+    private fun resolveActiveEngineMode(): ActiveEngineMode {
+        val hasWhisper = whisperModelManager.getModelFiles() != null
+        val hasFast = fastConformerModelManager?.getModelFiles() != null
+        return when {
+            hasFast && hasWhisper -> ActiveEngineMode.DUAL_REFEREE
+            hasFast -> ActiveEngineMode.FASTCONFORMER_ONLY
+            hasWhisper -> ActiveEngineMode.WHISPER_ONLY
+            else -> ActiveEngineMode.NONE
+        }
+    }
+
+    private fun updateActiveEngineModeSnapshot() {
+        val mode = resolveActiveEngineMode()
+        val whisperState = whisperModelManager.state.value
+        val fastState = fastConformerModelState.value
+        val status = when {
+            whisperState is WhisperModelState.Downloading -> {
+                val pct = (whisperState.progressFraction * 100).toInt()
+                "Whisper İndiriliyor (%$pct) • ${whisperState.currentFileLabelTr}"
+            }
+            fastState is FastConformerModelState.Downloading -> {
+                val pct = (fastState.progressFraction * 100).toInt()
+                "Tilawi İndiriliyor (%$pct) • ${fastState.currentFileLabelTr}"
+            }
+            mode == ActiveEngineMode.DUAL_REFEREE ->
+                "Hazır • Hakem Modu Aktif (Tilawi + Whisper)"
+            mode == ActiveEngineMode.FASTCONFORMER_ONLY ->
+                "Hazır • Tilawi FastConformer (Whisper eklenirse Hakem Modu açılır)"
+            mode == ActiveEngineMode.WHISPER_ONLY ->
+                "Hazır • Whisper Base Kur’an (Tilawi eklenirse Hakem Modu açılır)"
+            whisperState is WhisperModelState.Checking || fastState is FastConformerModelState.Checking ->
+                "Sinir ağı modelleri kontrol ediliyor..."
+            whisperState is WhisperModelState.Error || fastState is FastConformerModelState.Error ->
+                "Model Hatası • Tekrar deneyin"
+            else -> "Kurulum Gerekli • Çevrimdışı Sinir Ağı İndirin"
+        }
+        _session.update { snap ->
+            snap.copy(
+                activeEngineMode = mode,
+                connectionStatusTr = if (snap.sessionState == RecitationSessionState.Idle) status else snap.connectionStatusTr
+            )
+        }
     }
 
     private fun observeModelState() {
         scope.launch {
-            whisperModelManager.state.collect { modelState ->
-                if (_session.value.sessionState == RecitationSessionState.Idle) {
-                    val status = when (modelState) {
-                        WhisperModelState.Checking -> "Sinir ağı modeli kontrol ediliyor..."
-                        is WhisperModelState.NotDownloaded -> "Kurulum Gerekli • Whisper Kur’an Modeli (~${modelState.estimatedSizeMb} MB)"
-                        is WhisperModelState.Downloading -> {
-                            val pct = (modelState.progressFraction * 100).toInt()
-                            "Model İndiriliyor (%$pct) • ${modelState.currentFileLabelTr}"
-                        }
-                        is WhisperModelState.Ready -> "Hazır • Whisper Base Kur’an (Çevrimdışı • ${modelState.totalSizeMb} MB)"
-                        is WhisperModelState.Error -> "Model Hatası • Tekrar deneyin"
-                    }
-                    _session.update { it.copy(connectionStatusTr = status) }
-                }
+            whisperModelManager.state.collect {
+                updateActiveEngineModeSnapshot()
+            }
+        }
+        scope.launch {
+            fastConformerModelState.collect {
+                updateActiveEngineModeSnapshot()
             }
         }
     }
@@ -224,24 +303,92 @@ class LiveRecitationRepositoryImpl(
         if (snap.alignedWords.isEmpty()) return
         if (segment.isLikelyNoise && !isFinal) return
 
+        val fastReady = fastConformerModelManager?.getModelFiles() != null && fastConformerOnnxEngine != null
+        val whisperReady = whisperModelManager.getModelFiles() != null
+        val activeMode = when {
+            fastReady && whisperReady -> ActiveEngineMode.DUAL_REFEREE
+            fastReady -> ActiveEngineMode.FASTCONFORMER_ONLY
+            whisperReady -> ActiveEngineMode.WHISPER_ONLY
+            else -> ActiveEngineMode.NONE
+        }
+        if (activeMode == ActiveEngineMode.NONE) return
+
         if (isFinal) {
             _session.update {
                 it.copy(
                     sessionState = RecitationSessionState.AnalyzingSegment,
-                    connectionStatusTr = "Sinir ağı ayeti analiz ediyor..."
+                    connectionStatusTr = when (activeMode) {
+                        ActiveEngineMode.DUAL_REFEREE -> "Hakem Sistemi analiz ediyor (Tilawi + Whisper)..."
+                        ActiveEngineMode.FASTCONFORMER_ONLY -> "Tilawi FastConformer ayeti analiz ediyor..."
+                        else -> "Whisper Base Kur’an ayeti analiz ediyor..."
+                    }
                 )
             }
         }
 
+        val startCursor = snap.currentWordGlobalIndex.coerceAtLeast(0)
+        val expectedWindow = snap.alignedWords
+            .drop(startCursor)
+            .take(16)
         val priorContext = buildVerifiedPriorContext(snap)
-        val result = whisperOnnxEngine.transcribePcm16(
-            pcmBytes = segment.pcm16kMonoBytes,
-            maxNewTokens = if (isFinal) 112 else 64,
-            previousContextArabic = priorContext
-        )
 
-        result.onSuccess { transcription ->
-            val arabic = transcription.textArabic.trim()
+        var latencyTotalMs = 0L
+        var fastConfPct: Int? = null
+        val decisionResult: Result<RefereeDecision> = runCatching {
+            when (activeMode) {
+                ActiveEngineMode.DUAL_REFEREE -> {
+                    val fastEngine = fastConformerOnnxEngine!!
+                    val fastRes = fastEngine.transcribePcm16(segment.pcm16kMonoBytes).getOrThrow()
+                    latencyTotalMs += fastRes.latencyMs
+                    fastConfPct = (fastRes.meanConfidence * 100f).toInt().coerceIn(0, 100)
+
+                    if (!isFinal) {
+                        // Ultra-fast CTC stream for real-time partial tracking
+                        refereeEngine.fastSingleDecision(fastRes)
+                    } else if (!refereeEngine.shouldSummonWhisperReferee(fastRes, expectedWindow)) {
+                        refereeEngine.fastOnlyHighConfidenceDecision(fastRes)
+                    } else {
+                        _session.update {
+                            it.copy(connectionStatusTr = "İkinci hakem (Whisper) doğruluyor...")
+                        }
+                        val whisperRes = whisperOnnxEngine.transcribePcm16(
+                            pcmBytes = segment.pcm16kMonoBytes,
+                            maxNewTokens = 112,
+                            previousContextArabic = priorContext
+                        ).getOrThrow()
+                        latencyTotalMs += whisperRes.latencyMs
+                        refereeEngine.arbitrateDual(
+                            expectedWindowWords = expectedWindow,
+                            fastResult = fastRes,
+                            whisperResult = whisperRes
+                        )
+                    }
+                }
+
+                ActiveEngineMode.FASTCONFORMER_ONLY -> {
+                    val fastEngine = fastConformerOnnxEngine!!
+                    val fastRes = fastEngine.transcribePcm16(segment.pcm16kMonoBytes).getOrThrow()
+                    latencyTotalMs = fastRes.latencyMs
+                    fastConfPct = (fastRes.meanConfidence * 100f).toInt().coerceIn(0, 100)
+                    refereeEngine.fastSingleDecision(fastRes)
+                }
+
+                ActiveEngineMode.WHISPER_ONLY -> {
+                    val whisperRes = whisperOnnxEngine.transcribePcm16(
+                        pcmBytes = segment.pcm16kMonoBytes,
+                        maxNewTokens = if (isFinal) 112 else 64,
+                        previousContextArabic = priorContext
+                    ).getOrThrow()
+                    latencyTotalMs = whisperRes.latencyMs
+                    refereeEngine.whisperSingleDecision(whisperRes)
+                }
+
+                ActiveEngineMode.NONE -> error("Aktif sinir ağı modeli bulunamadı.")
+            }
+        }
+
+        decisionResult.onSuccess { decision ->
+            val arabic = decision.selectedTranscriptArabic.trim()
             if (arabic.isBlank()) {
                 if (isFinal && _session.value.sessionState == RecitationSessionState.AnalyzingSegment && !pendingFinalizeAfterSegment) {
                     _session.update {
@@ -262,7 +409,10 @@ class LiveRecitationRepositoryImpl(
                 transcriptArabic = arabic,
                 isFinal = isFinal,
                 words = _session.value.alignedWords,
-                timestampSeconds = _session.value.elapsedSeconds
+                timestampSeconds = _session.value.elapsedSeconds,
+                sourceLabelOverrideTr = decision.sourceLabelTr,
+                softenToCautionGlobalIndices = if (isFinal) decision.softenToCautionGlobalIndices else emptySet(),
+                confirmedByBothModels = isFinal && decision.confirmedByBothModels
             )
 
             val currentSnap = _session.value
@@ -286,6 +436,15 @@ class LiveRecitationRepositoryImpl(
                     isFinal && cur.sessionState == RecitationSessionState.AnalyzingSegment -> RecitationSessionState.Listening
                     else -> cur.sessionState
                 }
+                val modelBadgeText = when (decision.verdict) {
+                    RefereeVerdict.FAST_ONLY_HIGH_CONF -> "${activeMode.badgeTr} • Hızlı Onay (${latencyTotalMs} ms)"
+                    RefereeVerdict.AGREED_CORRECT,
+                    RefereeVerdict.AGREED_MISTAKE,
+                    RefereeVerdict.DISAGREEMENT_WHISPER_OK,
+                    RefereeVerdict.DISAGREEMENT_FAST_OK,
+                    RefereeVerdict.DISAGREEMENT_UNCERTAIN -> "${decision.verdict.labelTr} (${latencyTotalMs} ms)"
+                    else -> "${decision.sourceLabelTr} (${latencyTotalMs} ms)"
+                }
                 cur.copy(
                     sessionState = newState,
                     alignedWords = update.updatedWords,
@@ -296,13 +455,16 @@ class LiveRecitationRepositoryImpl(
                     lastHeardTranscriptArabic = arabic,
                     lastScorePercent = update.scorePercent,
                     lastFailedSegment = null,
-                    analyzedByModelName = "${WhisperModelManager.MODEL_DISPLAY_NAME_TR} (${transcription.latencyMs} ms)",
+                    activeEngineMode = activeMode,
+                    refereeSummaryTr = decision.summaryTr,
+                    lastFastConfidencePercent = fastConfPct ?: cur.lastFastConfidencePercent,
+                    analyzedByModelName = modelBadgeText,
                     lastResultWasClear = update.completedRange && combinedFindings.none { it.category.isConfirmedMistake },
                     lastResultSummaryTr = if (update.completedRange) {
                         "Maşallah, seçili ayet aralığı tamamlandı! Doğruluk: %${update.scorePercent ?: 100}"
                     } else cur.lastResultSummaryTr,
                     connectionStatusTr = if (newState == RecitationSessionState.Listening) {
-                        "Dinliyor • Whisper Base Kur’an (${transcription.latencyMs} ms)"
+                        "Dinliyor • ${activeMode.badgeTr} (${latencyTotalMs} ms)"
                     } else cur.connectionStatusTr
                 )
             }
@@ -520,8 +682,9 @@ class LiveRecitationRepositoryImpl(
         }
 
         // Check neural model readiness explicitly — never silently reset!
-        if (whisperModelManager.getModelFiles() == null) {
-            val msg = "Canlı sinir ağı takibi için önce yukarıdaki karttan Whisper Kur’an modelini (~106 MB) tek seferlik indirin."
+        val activeMode = resolveActiveEngineMode()
+        if (activeMode == ActiveEngineMode.NONE) {
+            val msg = "Canlı takip için önce yukarıdaki karttan Tilawi FastConformer (~88 MB) veya Whisper Kur’an (~106 MB) modelini indirin. En yüksek doğruluk için ikisini birlikte kurabilirsiniz."
             _session.update {
                 it.copy(
                     sessionState = RecitationSessionState.Error(msg),
@@ -580,18 +743,45 @@ class LiveRecitationRepositoryImpl(
                 lastScorePercent = null,
                 lastResultSummaryTr = null,
                 lastResultWasClear = false,
-                analyzedByModelName = WhisperModelManager.MODEL_DISPLAY_NAME_TR,
+                activeEngineMode = activeMode,
+                refereeSummaryTr = null,
+                lastFastConfidencePercent = null,
+                analyzedByModelName = activeMode.labelTr,
                 teacherStreamText = "",
-                connectionStatusTr = "Yapay sinir ağı belleğe yükleniyor..."
+                connectionStatusTr = when (activeMode) {
+                    ActiveEngineMode.DUAL_REFEREE -> "Hakem modelleri (Tilawi + Whisper) belleğe yükleniyor..."
+                    ActiveEngineMode.FASTCONFORMER_ONLY -> "Tilawi FastConformer belleğe yükleniyor..."
+                    else -> "Whisper Base Kur’an belleğe yükleniyor..."
+                }
             )
         }
 
         startJob?.cancel()
         startJob = scope.launch {
-            val loadRes = whisperOnnxEngine.ensureLoaded()
-            if (loadRes.isFailure) {
-                val errMsg = loadRes.exceptionOrNull()?.message
-                    ?: "Whisper ONNX modeli belleğe yüklenemedi. Modeli silip yeniden indirmeyi deneyin."
+            var loadedFast = false
+            var loadedWhisper = false
+            var lastErr: String? = null
+
+            if (activeMode == ActiveEngineMode.DUAL_REFEREE || activeMode == ActiveEngineMode.FASTCONFORMER_ONLY) {
+                val fastRes = fastConformerOnnxEngine?.ensureLoaded()
+                if (fastRes?.isSuccess == true) {
+                    loadedFast = true
+                } else {
+                    lastErr = fastRes?.exceptionOrNull()?.message
+                }
+            }
+
+            if (activeMode == ActiveEngineMode.DUAL_REFEREE || activeMode == ActiveEngineMode.WHISPER_ONLY) {
+                val whisperRes = whisperOnnxEngine.ensureLoaded()
+                if (whisperRes.isSuccess) {
+                    loadedWhisper = true
+                } else {
+                    lastErr = whisperRes.exceptionOrNull()?.message ?: lastErr
+                }
+            }
+
+            if (!loadedFast && !loadedWhisper) {
+                val errMsg = lastErr ?: "Sinir ağı modelleri belleğe yüklenemedi. Modeli silip yeniden indirmeyi deneyin."
                 _session.update {
                     it.copy(
                         sessionState = RecitationSessionState.Error(errMsg),
@@ -600,6 +790,18 @@ class LiveRecitationRepositoryImpl(
                     )
                 }
                 return@launch
+            }
+
+            val resolvedAfterLoad = when {
+                loadedFast && loadedWhisper -> ActiveEngineMode.DUAL_REFEREE
+                loadedFast -> ActiveEngineMode.FASTCONFORMER_ONLY
+                else -> ActiveEngineMode.WHISPER_ONLY
+            }
+            _session.update {
+                it.copy(
+                    activeEngineMode = resolvedAfterLoad,
+                    analyzedByModelName = resolvedAfterLoad.labelTr
+                )
             }
 
             val started = audioRecorder.start(
@@ -836,5 +1038,6 @@ class LiveRecitationRepositoryImpl(
         partialInferenceJob?.cancel()
         guidanceJob?.cancel()
         whisperOnnxEngine.release()
+        fastConformerOnnxEngine?.release()
     }
 }
