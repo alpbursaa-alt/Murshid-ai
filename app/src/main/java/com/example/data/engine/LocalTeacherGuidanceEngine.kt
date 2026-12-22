@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.flow
  */
 class LocalTeacherGuidanceEngine : AITeacherConversationEngine {
 
-    override val engineNameTr: String = "Yerel Kur'an Takip Motoru (Çevrimdışı)"
+    override val engineNameTr: String = "Whisper Base Kur’an (ONNX • Çevrimdışı)"
     override val isMockEngine: Boolean = false
 
     override fun reviewAudioSegment(

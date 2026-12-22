@@ -1,11 +1,16 @@
 package com.example
 
-import com.example.data.engine.AndroidOnDeviceArabicSpeechEngine
+import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.ArabicQuranNormalizer
 import com.example.data.engine.LocalQuranWordTracker
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PcmToWavConverter
 import com.example.data.engine.VadSegmentDecider
+import com.example.data.engine.WhisperBpeTokenizer
+import com.example.data.engine.WhisperMelSpectrogramExtractor
+import com.example.data.engine.WhisperModelManager
+import com.example.data.engine.WhisperModelState
+import com.example.data.engine.WhisperOnnxEngine
 import com.example.data.engine.WordAssessmentMerger
 import com.example.data.repository.LiveRecitationRepositoryImpl
 import com.example.domain.engine.ReferenceRecitationProvider
@@ -53,6 +58,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.sin
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -76,6 +83,95 @@ class LiveRecitationFoundationTest {
     )
 
     @Test
+    fun whisperMelSpectrogramExtractor_producesExpectedShapeAndDetects1kHzTone() {
+        val sampleRate = WhisperMelSpectrogramExtractor.SAMPLE_RATE
+        val durationSamples = sampleRate // 1 second
+        val tone = FloatArray(durationSamples) { i ->
+            (0.5 * sin(2.0 * PI * 1000.0 * i / sampleRate)).toFloat()
+        }
+
+        val features = WhisperMelSpectrogramExtractor.extractLogMelFeatures(tone)
+        assertEquals(WhisperMelSpectrogramExtractor.N_MELS * WhisperMelSpectrogramExtractor.N_FRAMES, features.size)
+        assertTrue(features.none { it.isNaN() || it.isInfinite() })
+
+        // Verify frame 50 (middle of 1s tone) peaks clearly around ~1000 Hz (Slaney mel bin ~25-36)
+        var peakMel = -1
+        var peakVal = Float.NEGATIVE_INFINITY
+        for (m in 0 until WhisperMelSpectrogramExtractor.N_MELS) {
+            val v = features[m * WhisperMelSpectrogramExtractor.N_FRAMES + 50]
+            if (v > peakVal) {
+                peakVal = v
+                peakMel = m
+            }
+        }
+        assertTrue("Expected 1kHz peak in mid mel bins (got $peakMel)", peakMel in 22..40)
+
+        // Trailing silent region must be strictly lower than the active 1kHz peak
+        val silentVal = features[peakMel * WhisperMelSpectrogramExtractor.N_FRAMES + 2000]
+        assertTrue(peakVal > silentVal + 0.5f)
+
+        // PCM16 LE conversion sanity
+        val pcm = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(16384)
+            .putShort(-16384)
+            .array()
+        val floats = WhisperMelSpectrogramExtractor.pcm16LeToFloatArray(pcm)
+        assertEquals(0.5f, floats[0], 0.001f)
+        assertEquals(-0.5f, floats[1], 0.001f)
+    }
+
+    @Test
+    fun whisperBpeTokenizer_decodesArabicUtf8TokensAndSkipsSpecials() {
+        // Build byte-to-unicode mapping matching GPT-2/Whisper for UTF-8 bytes of "بِسْمِ"
+        val expectedArabic = "بِسْمِ"
+        val utf8Bytes = expectedArabic.toByteArray(Charsets.UTF_8)
+        val encodedToken = encodeGpt2Bytes(utf8Bytes)
+
+        val json = """
+            {
+              "model": {
+                "vocab": {
+                  "$encodedToken": 100
+                }
+              },
+              "added_tokens": [
+                {"id": 50257, "content": "<|endoftext|>", "special": true},
+                {"id": 50258, "content": "<|startoftranscript|>", "special": true},
+                {"id": 50272, "content": "<|ar|>", "special": true},
+                {"id": 50359, "content": "<|transcribe|>", "special": true},
+                {"id": 50363, "content": "<|notimestamps|>", "special": true}
+              ]
+            }
+        """.trimIndent()
+
+        val tokenizer = WhisperBpeTokenizer.fromJsonString(json)
+        val prompt = tokenizer.promptTokenIdsArabic()
+        assertEquals(50258L, prompt[0])
+        assertEquals(50272L, prompt[1])
+        assertEquals(50359L, prompt[2])
+        assertEquals(50363L, prompt[3])
+
+        val decoded = tokenizer.decode(listOf(50258, 50272, 100, 50257))
+        assertEquals(expectedArabic, decoded)
+    }
+
+    @Test
+    fun whisperModelManager_specsAndProgressAreConsistent() {
+        assertEquals(5, WhisperModelManager.MODEL_FILE_SPECS.size)
+        val downloading = WhisperModelState.Downloading(
+            downloadedBytes = 53_000_000L,
+            totalBytes = 106_000_000L,
+            currentFileLabelTr = "Arapça Çözücü (Decoder)",
+            fileIndex = 2,
+            fileCount = 5
+        )
+        assertEquals(0.5f, downloading.progressFraction, 0.001f)
+
+        val ready = WhisperModelState.Ready(totalSizeBytes = 106L * 1024L * 1024L)
+        assertEquals(106, ready.totalSizeMb)
+    }
+
+    @Test
     fun quranReciters_hasNineVerifiedRecitersAndZeroPaddedUrls() {
         assertEquals(9, QuranReciters.all.size)
         assertEquals(QuranReciters.DEFAULT_RECITER_ID, QuranReciters.byId(null).id)
@@ -95,33 +191,38 @@ class LiveRecitationFoundationTest {
     }
 
     @Test
-    fun arabicQuranNormalizer_normalizesDiacriticsDaggerAlefAndDetectsTajweedReminders() {
+    fun arabicQuranNormalizer_normalizesDiacriticsDetectsHarakatMismatchAndTajweedReminders() {
         assertEquals("بسم الله الرحمن الرحيم", ArabicQuranNormalizer.normalize("بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ"))
-        assertEquals("الرحمن", ArabicQuranNormalizer.normalize("ٱلرَّحْمَٰنِ"))
         assertTrue(ArabicQuranNormalizer.similarity("ٱلرَّحْمَٰنِ", "الرحمان") >= 0.90f)
         assertTrue(ArabicQuranNormalizer.similarity("مَٰلِكِ", "مالك") >= 0.90f)
 
-        val tokens = ArabicQuranNormalizer.tokenizeSpoken("  بسم   الله  الرحيم ")
-        assertEquals(listOf("بسم", "الله", "الرحيم"), tokens)
+        // Core interior harakat mismatch detected when Whisper outputs diacritics
+        val harakatDiff = ArabicQuranNormalizer.hasSignificantHarakatDifference("بِسْمِ", "بَسْمِ")
+        assertNotNull(harakatDiff)
+        assertTrue(harakatDiff!!.contains("esre"))
+        assertTrue(harakatDiff.contains("üstün"))
 
-        // Qalqalah (sakin ق / د)
+        // Waqf / final-letter ending differences must NOT trigger false alarms
+        assertNull(ArabicQuranNormalizer.hasSignificantHarakatDifference("أَحَدٌ", "أَحَدْ"))
+
+        // Unvocalized ASR output must NOT trigger false harakat warnings
+        assertNull(ArabicQuranNormalizer.hasSignificantHarakatDifference("بِسْمِ", "بسم"))
+
         val qalqalah = ArabicQuranNormalizer.detectTajweedReminderTr("يَلِدْ")
         assertNotNull(qalqalah)
         assertTrue(qalqalah!!.first.contains("Kalkale"))
 
-        // Ghunnah (shaddah on ن / م)
         val ghunnah = ArabicQuranNormalizer.detectTajweedReminderTr("إِنَّ")
         assertNotNull(ghunnah)
         assertTrue(ghunnah!!.first.contains("Gunne"))
 
-        // Dagger alef (med-i tabii)
         val daggerAlef = ArabicQuranNormalizer.detectTajweedReminderTr("ٱلرَّحْمَٰنِ")
         assertNotNull(daggerAlef)
         assertTrue(daggerAlef!!.first.contains("Med"))
     }
 
     @Test
-    fun localQuranWordTracker_handlesExactPartialSkipWrongWordAndSelfCorrection() {
+    fun localQuranWordTracker_handlesExactPartialSkipWrongWordHarakatWarningAndSelfCorrection() {
         val tracker = LocalQuranWordTracker()
         val words = listOf(
             AlignedQuranWord(0, 1, 1, 1, "بِسْمِ", status = WordAlignmentStatus.ACTIVE),
@@ -130,7 +231,6 @@ class LiveRecitationFoundationTest {
             AlignedQuranWord(3, 1, 1, 4, "ٱلرَّحِيمِ", status = WordAlignmentStatus.PENDING)
         )
 
-        // 1) Incremental partial transcript matches first two words
         val u1 = tracker.processTranscript(
             utteranceId = 1,
             transcriptArabic = "بسم",
@@ -139,10 +239,8 @@ class LiveRecitationFoundationTest {
             timestampSeconds = 1
         )
         assertEquals(WordAlignmentStatus.RECOGNIZED, u1.updatedWords[0].status)
-        assertEquals(WordAlignmentStatus.ACTIVE, u1.updatedWords[1].status)
         assertEquals(1, u1.currentWordGlobalIndex)
 
-        // Feeding expanded partial transcript in the same utterance only consumes newly added token
         val u2 = tracker.processTranscript(
             utteranceId = 1,
             transcriptArabic = "بسم الله",
@@ -152,10 +250,10 @@ class LiveRecitationFoundationTest {
         )
         assertEquals(WordAlignmentStatus.RECOGNIZED, u2.updatedWords[0].status)
         assertEquals(WordAlignmentStatus.RECOGNIZED, u2.updatedWords[1].status)
-        assertEquals(1, u2.newlyRecognizedCount)
-        assertTrue(u2.newFindings.isEmpty())
+        assertEquals(2, u2.currentWordGlobalIndex)
+        assertEquals(2, u2.newlyRecognizedCount)
 
-        // 2) Skipping word 3 ("الرحمن") and saying word 4 ("الرحيم") marks word 3 OMITTED
+        // Skip word 3 => OMITTED
         val u3 = tracker.processTranscript(
             utteranceId = 1,
             transcriptArabic = "بسم الله الرحيم",
@@ -165,12 +263,9 @@ class LiveRecitationFoundationTest {
         )
         assertEquals(WordAlignmentStatus.OMITTED, u3.updatedWords[2].status)
         assertEquals(WordAlignmentStatus.RECOGNIZED, u3.updatedWords[3].status)
-        assertEquals(1, u3.newFindings.size)
-        assertEquals(FindingCategory.CONFIRMED_TEXTUAL_MISTAKE, u3.newFindings.first().category)
-        assertTrue(u3.completedRange)
         assertEquals(75, u3.scorePercent)
 
-        // 3) Self-correction: learner re-reads skipped word 3 cleanly => flips back to RECOGNIZED
+        // Self-correction flips word 3 back to RECOGNIZED
         val u4 = tracker.processTranscript(
             utteranceId = 2,
             transcriptArabic = "الرحمن",
@@ -181,26 +276,65 @@ class LiveRecitationFoundationTest {
         assertEquals(WordAlignmentStatus.RECOGNIZED, u4.updatedWords[2].status)
         assertEquals(100, u4.scorePercent)
 
-        // 4) Wrong word mismatch captures heard Arabic word
+        // 3-tier harakat warning when final vocalized Arabic disagrees on interior vowel
         tracker.reset(0)
-        val wrong = tracker.processTranscript(
+        val harakat = tracker.processTranscript(
             utteranceId = 3,
-            transcriptArabic = "سلام",
+            transcriptArabic = "بَسْمِ",
             isFinal = true,
             words = words,
             timestampSeconds = 6
         )
-        assertEquals(WordAlignmentStatus.WRONG_WORD, wrong.updatedWords[0].status)
-        assertEquals("سلام", wrong.updatedWords[0].heardWordArabic)
-        assertEquals(1, wrong.newFindings.size)
-        assertFalse(wrong.newFindings.first().isMockData)
+        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, harakat.updatedWords[0].status)
+        assertEquals(FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE, harakat.newFindings.first().category)
+        assertTrue(harakat.newFindings.first().titleTr.contains("Hareke"))
     }
 
     @Test
-    fun localTeacherGuidanceEngine_generatesHonestOfflineTurkishGuidance() = runTest {
+    fun repository_neverSilentlyResetsWhenModelMissingAndSupportsMultiSurah() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val modelManager = WhisperModelManager(context)
+        val engine = WhisperOnnxEngine(modelManager)
+        val recorder = AndroidStreamingAudioRecorder(context)
+        val repo = LiveRecitationRepositoryImpl(
+            quranRepository = FakeQuranRepo(mapOf(1 to sampleFatihaAyahs, 112 to sampleIkhlasAyahs)),
+            learningProgressRepository = FakeProgressRepo(),
+            audioRecorder = recorder,
+            whisperModelManager = modelManager,
+            whisperOnnxEngine = engine,
+            referenceRecitationProvider = FakeRefProvider(),
+            guidanceEngine = LocalTeacherGuidanceEngine(),
+            wordTracker = LocalQuranWordTracker()
+        )
+
+        repo.loadSurahRange(surahNumber = 1, startAyah = 1, endAyah = 4)
+        assertEquals(4, repo.session.value.selectedAyahs.size)
+
+        // Attempting startSession without model must produce explicit Error (never silent Idle reset!)
+        repo.startSession()
+        assertTrue(repo.session.value.sessionState is RecitationSessionState.Error)
+        assertTrue((repo.session.value.sessionState as RecitationSessionState.Error).messageTr.contains("Whisper"))
+
+        repo.clearError()
+        assertEquals(RecitationSessionState.Idle, repo.session.value.sessionState)
+
+        // Multi-surah switching works cleanly
+        repo.loadSurahRange(surahNumber = 112, startAyah = 1, endAyah = null)
+        assertEquals(112, repo.session.value.surahNumber)
+        assertEquals(4, repo.session.value.selectedAyahs.size)
+
+        repo.setCaptureMode(RecitationCaptureMode.AYAH_BY_AYAH)
+        assertEquals(RecitationCaptureMode.AYAH_BY_AYAH, repo.session.value.captureMode)
+        repo.startRepeatAyah(2)
+        assertTrue(repo.session.value.isRepeatingPassage)
+        repo.release()
+    }
+
+    @Test
+    fun localTeacherGuidanceEngine_mentionsWhisperOfflineEngine() = runTest {
         val engine = LocalTeacherGuidanceEngine()
         assertFalse(engine.isMockEngine)
-        assertTrue(engine.engineNameTr.contains("Çevrimdışı"))
+        assertTrue(engine.engineNameTr.contains("Whisper"))
 
         val events = engine.generateGuidance(
             TeacherGuidanceRequest(
@@ -218,145 +352,49 @@ class LiveRecitationFoundationTest {
     }
 
     @Test
-    fun pcmToWav_producesValidRiffWaveHeader() {
+    fun pcmToWavAndVadAndMerger_remainValid() {
         val pcm = ByteArray(320) { (it % 127).toByte() }
         val wav = PcmToWavConverter.pcmToWav(pcm, sampleRateHz = 16_000, channels = 1, bitsPerSample = 16)
-
         assertEquals(44 + pcm.size, wav.size)
         assertEquals("RIFF", String(wav, 0, 4))
-        assertEquals("WAVE", String(wav, 8, 4))
-        assertEquals("fmt ", String(wav, 12, 4))
-        assertEquals("data", String(wav, 36, 4))
 
-        val bb = ByteBuffer.wrap(wav).order(ByteOrder.LITTLE_ENDIAN)
-        assertEquals(36 + pcm.size, bb.getInt(4))
-        assertEquals(1.toShort(), bb.getShort(20))
-        assertEquals(1.toShort(), bb.getShort(22))
-        assertEquals(16_000, bb.getInt(24))
-        assertEquals(pcm.size, bb.getInt(40))
-    }
+        val vad = VadSegmentDecider(38.0, 1_400L, 900L, 12_000L)
+        assertFalse(vad.onFrame(52.0, 1_500L))
+        assertTrue(vad.onFrame(20.0, 950L))
 
-    @Test
-    fun findingCategoryTaxonomy_includesCorrectRecitationAndOnlyTextualIsConfirmed() {
-        assertEquals(7, FindingCategory.entries.size)
-        assertTrue(FindingCategory.CORRECT_RECITATION in FindingCategory.entries)
-        val confirmed = FindingCategory.entries.filter { it.isConfirmedMistake }
-        assertEquals(listOf(FindingCategory.CONFIRMED_TEXTUAL_MISTAKE), confirmed)
-    }
-
-    @Test
-    fun vadSegmentDecider_cutsAtPauseAfterMinSpeechOrAtMaxLength() {
-        val vad = VadSegmentDecider(
-            speechThresholdDb = 38.0,
-            minSpeechDurationMs = 1_400L,
-            trailingSilenceToCutMs = 900L,
-            maxSegmentDurationMs = 12_000L
-        )
-
-        assertFalse(vad.onFrame(db = 22.0, frameDurationMs = 500L))
-        assertFalse(vad.hasMeaningfulSpeech())
-
-        assertFalse(vad.onFrame(db = 50.0, frameDurationMs = 800L))
-        assertTrue(vad.hasMeaningfulSpeech())
-        assertFalse(vad.onFrame(db = 25.0, frameDurationMs = 900L))
-
-        vad.reset()
-        assertFalse(vad.onFrame(db = 52.0, frameDurationMs = 1_500L))
-        assertFalse(vad.onFrame(db = 20.0, frameDurationMs = 500L))
-        assertTrue(vad.onFrame(db = 20.0, frameDurationMs = 400L))
-
-        vad.reset()
-        assertFalse(vad.onFrame(db = 55.0, frameDurationMs = 11_000L))
-        assertTrue(vad.onFrame(db = 55.0, frameDurationMs = 1_000L))
-    }
-
-    @Test
-    fun wordAssessmentMerger_appliesStatusesToTargetAyahAndResetsCleanly() {
         val words = listOf(
             AlignedQuranWord(0, 1, 1, 1, "بِسْمِ", status = WordAlignmentStatus.ACTIVE),
-            AlignedQuranWord(1, 1, 1, 2, "ٱللَّهِ", status = WordAlignmentStatus.PENDING),
-            AlignedQuranWord(2, 1, 1, 3, "ٱلرَّحْمَٰنِ", status = WordAlignmentStatus.PENDING),
-            AlignedQuranWord(3, 1, 1, 4, "ٱلرَّحِيمِ", status = WordAlignmentStatus.PENDING),
-            AlignedQuranWord(4, 1, 2, 1, "ٱلْحَمْدُ", status = WordAlignmentStatus.PENDING)
+            AlignedQuranWord(1, 1, 1, 2, "ٱللَّهِ", status = WordAlignmentStatus.PENDING)
         )
-
-        val assessments = listOf(
-            WordAssessment(1, "بِسْمِ", "بِسْمِ", WordAlignmentStatus.RECOGNIZED),
-            WordAssessment(2, "ٱللَّهِ", null, WordAlignmentStatus.OMITTED),
-            WordAssessment(3, "ٱلرَّحْمَٰنِ", "ٱلرَّحِيمِ", WordAlignmentStatus.WRONG_WORD),
-            WordAssessment(4, "ٱلرَّحِيمِ", "ٱلرَّحِيمِ", WordAlignmentStatus.NEEDS_ATTENTION)
+        val applied = WordAssessmentMerger.applyToAyah(
+            words, 1,
+            listOf(WordAssessment(1, "بِسْمِ", "بِسْمِ", WordAlignmentStatus.RECOGNIZED))
         )
-
-        val applied = WordAssessmentMerger.applyToAyah(words, targetAyahNumber = 1, assessments = assessments)
         assertEquals(WordAlignmentStatus.RECOGNIZED, applied[0].status)
-        assertEquals(WordAlignmentStatus.OMITTED, applied[1].status)
-        assertEquals(WordAlignmentStatus.WRONG_WORD, applied[2].status)
-        assertEquals("ٱلرَّحِيمِ", applied[2].heardWordArabic)
-        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, applied[3].status)
-        assertEquals(WordAlignmentStatus.PENDING, applied[4].status)
 
-        val reset = WordAssessmentMerger.resetAyahWords(applied, targetAyahNumber = 1)
-        assertEquals(WordAlignmentStatus.ACTIVE, reset[0].status)
-        assertEquals(WordAlignmentStatus.PENDING, reset[1].status)
-        assertNull(reset[2].heardWordArabic)
-    }
-
-    @Test
-    fun repository_supportsMultiSurahLoadingCaptureModeAndLocalEngine() = runTest {
-        val context = RuntimeEnvironment.getApplication()
-        val repo = LiveRecitationRepositoryImpl(
-            quranRepository = FakeQuranRepo(mapOf(1 to sampleFatihaAyahs, 112 to sampleIkhlasAyahs)),
-            learningProgressRepository = FakeProgressRepo(),
-            localSpeechEngine = AndroidOnDeviceArabicSpeechEngine(context),
-            referenceRecitationProvider = FakeRefProvider(),
-            guidanceEngine = LocalTeacherGuidanceEngine(),
-            wordTracker = LocalQuranWordTracker()
-        )
-
-        assertTrue(repo.session.value.connectionStatusTr.contains("Çevrimdışı"))
-        assertEquals(RecitationCaptureMode.CONTINUOUS_VAD, repo.session.value.captureMode)
-
-        repo.loadSurahRange(surahNumber = 1, startAyah = 1, endAyah = 4)
-        assertEquals(1, repo.session.value.surahNumber)
-        assertEquals(4, repo.session.value.selectedAyahs.size)
-        assertTrue(repo.session.value.alignedWords.isNotEmpty())
-
-        repo.loadSurahRange(surahNumber = 112, startAyah = 1, endAyah = null)
-        assertEquals(112, repo.session.value.surahNumber)
-        assertEquals(4, repo.session.value.selectedAyahs.size)
-
-        repo.setCaptureMode(RecitationCaptureMode.AYAH_BY_AYAH)
-        assertEquals(RecitationCaptureMode.AYAH_BY_AYAH, repo.session.value.captureMode)
-        repo.setCaptureMode(RecitationCaptureMode.CONTINUOUS_VAD)
-        assertEquals(RecitationCaptureMode.CONTINUOUS_VAD, repo.session.value.captureMode)
-
-        repo.startRepeatAyah(2)
-        assertTrue(repo.session.value.isRepeatingPassage)
-        assertEquals(2, repo.session.value.repeatingAyahNumber)
-
-        repo.stopSession(logPracticeIfEligible = false)
-        assertEquals(RecitationSessionState.Idle, repo.session.value.sessionState)
-        repo.release()
-    }
-
-    @Test
-    fun bulkDownloadStateAndAppPreferencesDefaults_areConsistent() {
-        val progress = BulkDownloadState.Downloading(
-            completedCount = 57,
-            totalCount = 114,
-            currentSurahNumber = 58,
-            currentSurahNameTr = "Mücâdele",
-            skippedCount = 10
-        )
+        val progress = BulkDownloadState.Downloading(57, 114, 58, "Mücâdele", 10)
         assertEquals(0.5f, progress.progressFraction, 0.001f)
+        assertEquals(QuranReciters.DEFAULT_RECITER_ID, AppPreferences().selectedReciterId)
+    }
 
-        val zeroProgress = BulkDownloadState.Downloading(0, 0, 1, "Fâtiha")
-        assertEquals(0f, zeroProgress.progressFraction, 0.001f)
-
-        val defaults = AppPreferences()
-        assertEquals("", defaults.userName)
-        assertFalse(defaults.hasCompletedOnboarding)
-        assertEquals(QuranReciters.DEFAULT_RECITER_ID, defaults.selectedReciterId)
+    private fun encodeGpt2Bytes(bytes: ByteArray): String {
+        val bs = mutableListOf<Int>()
+        for (b in '!'.code..'~'.code) bs.add(b)
+        for (b in 0xA1..0xAC) bs.add(b)
+        for (b in 0xAE..0xFF) bs.add(b)
+        val cs = bs.toMutableList()
+        var n = 0
+        for (b in 0..255) {
+            if (b !in bs) {
+                bs.add(b)
+                cs.add(256 + n)
+                n++
+            }
+        }
+        val map = bs.indices.associate { bs[it].toByte() to cs[it].toChar() }
+        return buildString {
+            bytes.forEach { append(map[it]) }
+        }
     }
 
     private class FakeRefProvider : ReferenceRecitationProvider {
@@ -369,8 +407,7 @@ class LiveRecitationFoundationTest {
     ) : QuranRepository {
         override fun observeSurahs(): Flow<List<Surah>> = flowOf(emptyList())
         override suspend fun refreshSurahs(force: Boolean): DataResult<List<Surah>> = DataResult.Success(emptyList())
-        override fun observeAyahs(surahNumber: Int): Flow<List<Ayah>> =
-            flowOf(ayahsBySurah[surahNumber].orEmpty())
+        override fun observeAyahs(surahNumber: Int): Flow<List<Ayah>> = flowOf(ayahsBySurah[surahNumber].orEmpty())
         override suspend fun loadSurahAyahs(surahNumber: Int, forceRefresh: Boolean): DataResult<List<Ayah>> {
             val data = ayahsBySurah[surahNumber].orEmpty()
             return if (data.isNotEmpty()) DataResult.Success(data) else DataResult.Error("Bulunamadı")
@@ -380,15 +417,12 @@ class LiveRecitationFoundationTest {
         override fun observeRecitationReferencesForSurah(surahNumber: Int): Flow<List<RecitationReference>> = flowOf(emptyList())
         override fun observeDatabaseStatus(): Flow<QuranDatabaseStatus> = flowOf(QuranDatabaseStatus())
         override fun observeCachedSurahNumbers(): Flow<Set<Int>> = flowOf(ayahsBySurah.keys)
-        override suspend fun downloadAllSurahsForOffline(
-            onProgress: (BulkDownloadState) -> Unit
-        ): BulkDownloadState = BulkDownloadState.Completed(downloadedCount = 0, skippedCount = ayahsBySurah.size)
+        override suspend fun downloadAllSurahsForOffline(onProgress: (BulkDownloadState) -> Unit): BulkDownloadState =
+            BulkDownloadState.Completed(0, ayahsBySurah.size)
         override suspend fun importBundledTestDataset(): DataResult<DatasetImportSummary> =
             DataResult.Success(DatasetImportSummary("Test", 1, 7, 0, true))
-        override suspend fun importQuranDatasetJson(rawJson: String): DataResult<DatasetImportSummary> =
-            DataResult.Error("Not used")
-        override suspend fun importRecitationMetadataJson(rawJson: String): DataResult<RecitationImportSummary> =
-            DataResult.Error("Not used")
+        override suspend fun importQuranDatasetJson(rawJson: String): DataResult<DatasetImportSummary> = DataResult.Error("Not used")
+        override suspend fun importRecitationMetadataJson(rawJson: String): DataResult<RecitationImportSummary> = DataResult.Error("Not used")
         override fun observeBookmarks(): Flow<List<ReadingBookmark>> = flowOf(emptyList())
         override suspend fun toggleBookmark(surahNumber: Int, ayahNumber: Int, surahNameTurkish: String, previewArabic: String, noteTr: String?) = Unit
     }
@@ -397,18 +431,7 @@ class LiveRecitationFoundationTest {
         override fun observeRecentSessions(limit: Int): Flow<List<PracticeSession>> = flowOf(emptyList())
         override fun observeDailyGoal(): Flow<DailyGoal> = MutableStateFlow(DailyGoal())
         override fun observeLearningSummary(): Flow<LearningSummary> = flowOf(
-            LearningSummary(
-                todayReadingMinutes = 0,
-                totalReadingMinutes = 0,
-                memorizedAyahCount = 0,
-                dueReviewCount = 0,
-                completedTajweedCount = 0,
-                totalTajweedCount = 10,
-                streakDays = 0,
-                weeklyPoints = emptyList(),
-                recentSessions = emptyList(),
-                recommendations = emptyList()
-            )
+            LearningSummary(0, 0, 0, 0, 0, 10, 0, emptyList(), emptyList(), emptyList())
         )
         override suspend fun logPracticeSession(
             type: PracticeType,

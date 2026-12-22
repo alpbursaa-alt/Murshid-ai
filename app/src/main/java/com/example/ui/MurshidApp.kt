@@ -332,6 +332,7 @@ fun MurshidApp(container: AppContainer) {
         }
 
         if (showSettingsSheet) {
+            val whisperModelState by teacherViewModel.whisperModelState.collectAsStateWithLifecycle()
             MurshidSettingsSheet(
                 preferences = preferences,
                 onDismiss = { showSettingsSheet = false },
@@ -339,7 +340,11 @@ fun MurshidApp(container: AppContainer) {
                 onShowTranslationChange = settingsViewModel::setShowTranslation,
                 onArabicFontSizeChange = settingsViewModel::setArabicFontSize,
                 onUserNameSave = settingsViewModel::setUserName,
-                onReciterChange = settingsViewModel::setSelectedReciterId
+                onReciterChange = settingsViewModel::setSelectedReciterId,
+                whisperModelState = whisperModelState,
+                onDownloadWhisperModel = teacherViewModel::downloadWhisperModel,
+                onCancelWhisperModel = teacherViewModel::cancelWhisperModelDownload,
+                onDeleteWhisperModel = teacherViewModel::deleteWhisperModel
             )
         }
     }

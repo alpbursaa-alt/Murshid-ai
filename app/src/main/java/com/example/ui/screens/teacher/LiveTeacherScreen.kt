@@ -79,6 +79,7 @@ fun LiveTeacherScreen(
 ) {
     val context = LocalContext.current
     val session by viewModel.session.collectAsStateWithLifecycle()
+    val whisperModelState by viewModel.whisperModelState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val notice by viewModel.noticeMessageTr.collectAsStateWithLifecycle()
     val extended = MurshidThemeTokens.extended
@@ -119,10 +120,12 @@ fun LiveTeacherScreen(
         }
     }
 
+    val isConnecting = session.sessionState == RecitationSessionState.Connecting
     val isRecording = session.sessionState == RecitationSessionState.Listening
     val isPaused = session.sessionState == RecitationSessionState.Paused
     val isAnalyzing = session.sessionState == RecitationSessionState.AnalyzingSegment
-    val canChangeSelection = !isRecording && !isPaused && !isAnalyzing
+    val isModelReady = whisperModelState is com.example.data.engine.WhisperModelState.Ready
+    val canChangeSelection = !isConnecting && !isRecording && !isPaused && !isAnalyzing
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         LazyColumn(
@@ -182,6 +185,16 @@ fun LiveTeacherScreen(
                     selectedMode = session.captureMode,
                     enabled = canChangeSelection,
                     onModeSelected = viewModel::setCaptureMode
+                )
+            }
+
+            // One-time Whisper Base Quran ONNX Neural Model setup / status card
+            item {
+                WhisperModelSetupCard(
+                    modelState = whisperModelState,
+                    onDownloadClick = viewModel::downloadWhisperModel,
+                    onCancelClick = viewModel::cancelWhisperModelDownload,
+                    onDeleteClick = viewModel::deleteWhisperModel
                 )
             }
 
@@ -437,16 +450,54 @@ fun LiveTeacherScreen(
                             }
 
                             // Primary Action Row
-                            if (!isRecording && !isPaused && !isAnalyzing) {
+                            if (isConnecting) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Button(
+                                        onClick = {},
+                                        enabled = false,
+                                        modifier = Modifier
+                                            .weight(1.3f)
+                                            .height(52.dp)
+                                            .testTag("preparing_recitation_button"),
+                                        shape = MaterialTheme.shapes.medium
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text("Model Hazırlanıyor…")
+                                    }
+                                    OutlinedButton(
+                                        onClick = viewModel::stopSession,
+                                        modifier = Modifier
+                                            .weight(0.7f)
+                                            .height(52.dp)
+                                            .testTag("cancel_connecting_button"),
+                                        shape = MaterialTheme.shapes.medium
+                                    ) {
+                                        Text("İptal")
+                                    }
+                                }
+                            } else if (!isRecording && !isPaused && !isAnalyzing) {
                                 Button(
                                     onClick = {
                                         highlightedWordIndex = null
-                                        if (hasMicPermission) {
+                                        if (!isModelReady) {
+                                            viewModel.downloadWhisperModel()
+                                        } else if (hasMicPermission) {
                                             viewModel.startSession()
                                         } else {
                                             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
                                     },
+                                    enabled = whisperModelState !is com.example.data.engine.WhisperModelState.Downloading &&
+                                        whisperModelState !is com.example.data.engine.WhisperModelState.Checking,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(52.dp)
@@ -456,10 +507,11 @@ fun LiveTeacherScreen(
                                     Icon(Icons.Outlined.Mic, contentDescription = null, modifier = Modifier.size(20.dp))
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
-                                        if (session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
-                                            "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Canlı Oku"
-                                        } else {
-                                            "Canlı Takibi Başlat (Çevrimdışı)"
+                                        when {
+                                            !isModelReady -> "Önce Modeli İndir (~106 MB)"
+                                            session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH ->
+                                                "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Canlı Oku"
+                                            else -> "Canlı Takibi Başlat (Whisper ONNX)"
                                         }
                                     )
                                 }

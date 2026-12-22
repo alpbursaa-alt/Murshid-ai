@@ -1,5 +1,6 @@
 package com.example.domain.repository
 
+import com.example.data.engine.WhisperModelState
 import com.example.domain.model.LiveRecitationSessionSnapshot
 import com.example.domain.model.RecitationCaptureMode
 import com.example.domain.model.RecitationFinding
@@ -8,6 +9,12 @@ import kotlinx.coroutines.flow.StateFlow
 
 interface LiveRecitationRepository {
     val session: StateFlow<LiveRecitationSessionSnapshot>
+    val whisperModelState: StateFlow<WhisperModelState>
+
+    fun downloadWhisperModel()
+    fun cancelWhisperModelDownload()
+    fun deleteWhisperModel()
+    fun refreshWhisperModelStatus()
 
     suspend fun loadSurahRange(
         surahNumber: Int = 1,

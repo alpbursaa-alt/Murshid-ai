@@ -96,6 +96,74 @@ object ArabicQuranNormalizer {
     }
 
     /**
+     * Checks whether two consonant-matching Arabic words have a meaningful core harakat mismatch
+     * (fatha/kasra/damma/shaddah) when the recognizer actually emitted diacritics.
+     * Ignores final-letter waqf/tanween endings so natural pausing never causes false alarms.
+     */
+    fun hasSignificantHarakatDifference(expectedUthmani: String, spokenVocalized: String): String? {
+        val coreHarakat = setOf('\u064E', '\u064F', '\u0650', '\u0651', '\u0652') // fatha, damma, kasra, shaddah, sukun
+        val spokenHasDiacritics = spokenVocalized.any { it in coreHarakat }
+        if (!spokenHasDiacritics) return null
+
+        val expPairs = extractLetterHarakatPairs(expectedUthmani)
+        val spkPairs = extractLetterHarakatPairs(spokenVocalized)
+        if (expPairs.isEmpty() || spkPairs.isEmpty()) return null
+
+        // Compare interior letters (exclude final letter to respect waqf/sukun pausing)
+        val limit = min(expPairs.size, spkPairs.size) - 1
+        for (i in 0 until max(0, limit)) {
+            val (ec, eh) = expPairs[i]
+            val (sc, sh) = spkPairs[i]
+            if (normalize(ec.toString()) != normalize(sc.toString())) continue
+            if (eh == null || sh == null) continue
+            if (eh != sh) {
+                val expLabel = harakatNameTr(eh)
+                val spkLabel = harakatNameTr(sh)
+                if (expLabel != null && spkLabel != null) {
+                    return "'$ec' harfinde $expLabel beklenirken $spkLabel algılandı."
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractLetterHarakatPairs(word: String): List<Pair<Char, Char?>> {
+        val coreHarakat = setOf('\u064E', '\u064F', '\u0650', '\u0651', '\u0652')
+        val pairs = mutableListOf<Pair<Char, Char?>>()
+        var i = 0
+        while (i < word.length) {
+            val c = word[i]
+            if (c in '\u0621'..'\u064A' || c == 'ٱ') {
+                var primaryHarakah: Char? = null
+                var j = i + 1
+                while (j < word.length && word[j] !in '\u0621'..'\u064A' && word[j] != 'ٱ') {
+                    val mark = word[j]
+                    if (mark in coreHarakat && primaryHarakah == null) {
+                        primaryHarakah = mark
+                    } else if (mark == '\u0651') {
+                        primaryHarakah = '\u0651' // prioritize shaddah
+                    }
+                    j++
+                }
+                pairs.add(c to primaryHarakah)
+                i = j
+            } else {
+                i++
+            }
+        }
+        return pairs
+    }
+
+    private fun harakatNameTr(mark: Char): String? = when (mark) {
+        '\u064E' -> "üstün (fetha)"
+        '\u0650' -> "esre (kesra)"
+        '\u064F' -> "ötre (damme)"
+        '\u0651' -> "şedde"
+        '\u0652' -> "cezim (sükûn)"
+        else -> null
+    }
+
+    /**
      * Extracts honest, rule-based Tajweed reminders from verified Arabic spelling patterns.
      * Never claims acoustic measurement; purely reminds learner what to watch for in that word.
      */

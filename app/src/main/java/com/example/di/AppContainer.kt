@@ -3,11 +3,13 @@ package com.example.di
 import android.content.Context
 import androidx.room.Room
 import com.example.data.engine.AndroidMicrophoneMonitor
-import com.example.data.engine.AndroidOnDeviceArabicSpeechEngine
 import com.example.data.engine.AndroidReferenceAudioPlayer
+import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PlannedQuranAiTeacher
 import com.example.data.engine.RoomReferenceRecitationProvider
+import com.example.data.engine.WhisperModelManager
+import com.example.data.engine.WhisperOnnxEngine
 import com.example.data.importer.JsonQuranDatasetImporter
 import com.example.data.local.MurshidDatabase
 import com.example.data.local.MurshidDatabaseMigrations
@@ -122,15 +124,25 @@ class AppContainer(context: Context) {
         RoomReferenceRecitationProvider(database.quranDao(), settingsRepository)
     }
 
-    val localArabicSpeechEngine: AndroidOnDeviceArabicSpeechEngine by lazy {
-        AndroidOnDeviceArabicSpeechEngine(appContext)
+    val whisperModelManager: WhisperModelManager by lazy {
+        WhisperModelManager(appContext)
+    }
+
+    val whisperOnnxEngine: WhisperOnnxEngine by lazy {
+        WhisperOnnxEngine(whisperModelManager)
+    }
+
+    val streamingAudioRecorder: AndroidStreamingAudioRecorder by lazy {
+        AndroidStreamingAudioRecorder(appContext)
     }
 
     val liveRecitationRepository: LiveRecitationRepository by lazy {
         LiveRecitationRepositoryImpl(
             quranRepository = quranRepository,
             learningProgressRepository = learningProgressRepository,
-            localSpeechEngine = localArabicSpeechEngine,
+            audioRecorder = streamingAudioRecorder,
+            whisperModelManager = whisperModelManager,
+            whisperOnnxEngine = whisperOnnxEngine,
             referenceRecitationProvider = referenceRecitationProvider,
             guidanceEngine = LocalTeacherGuidanceEngine()
         )

@@ -98,7 +98,11 @@ fun MurshidSettingsSheet(
     onShowTranslationChange: (Boolean) -> Unit,
     onArabicFontSizeChange: (Float) -> Unit,
     onUserNameSave: (String) -> Unit,
-    onReciterChange: (String) -> Unit = {}
+    onReciterChange: (String) -> Unit = {},
+    whisperModelState: com.example.data.engine.WhisperModelState? = null,
+    onDownloadWhisperModel: () -> Unit = {},
+    onCancelWhisperModel: () -> Unit = {},
+    onDeleteWhisperModel: () -> Unit = {}
 ) {
     val focusManager = LocalFocusManager.current
     var draftName by remember(preferences.userName) { mutableStateOf(preferences.userName) }
@@ -290,6 +294,24 @@ fun MurshidSettingsSheet(
                 ) {
                     Text("Değiştir")
                 }
+            }
+
+            if (whisperModelState != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+                ManuscriptDivider()
+                Spacer(modifier = Modifier.height(16.dp))
+                Text(
+                    text = "Canlı Takip Sinir Ağı Modeli",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                com.example.ui.screens.teacher.WhisperModelSetupCard(
+                    modelState = whisperModelState,
+                    onDownloadClick = onDownloadWhisperModel,
+                    onCancelClick = onCancelWhisperModel,
+                    onDeleteClick = onDeleteWhisperModel
+                )
             }
         }
     }

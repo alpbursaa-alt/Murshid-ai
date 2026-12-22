@@ -1,9 +1,11 @@
 package com.example.data.repository
 
-import com.example.data.engine.AndroidOnDeviceArabicSpeechEngine
+import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.LocalQuranWordTracker
-import com.example.data.engine.LocalSpeechEngineState
-import com.example.data.engine.LocalSpeechTranscriptEvent
+import com.example.data.engine.StreamingRecorderState
+import com.example.data.engine.WhisperModelManager
+import com.example.data.engine.WhisperModelState
+import com.example.data.engine.WhisperOnnxEngine
 import com.example.data.engine.WordAssessmentMerger
 import com.example.data.local.TurkishSurahMetadata
 import com.example.domain.engine.AITeacherConversationEngine
@@ -11,6 +13,7 @@ import com.example.domain.engine.ReferenceRecitationProvider
 import com.example.domain.engine.TeacherGuidanceRequest
 import com.example.domain.engine.TeacherStreamEvent
 import com.example.domain.model.AlignedQuranWord
+import com.example.domain.model.AudioSegment
 import com.example.domain.model.Ayah
 import com.example.domain.model.DataResult
 import com.example.domain.model.FindingCategory
@@ -38,17 +41,22 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 100% local, zero-cloud Live Quran Teacher repository.
- * - Uses Android's built-in on-device SpeechRecognizer (ar-SA) with partial results.
- * - Uses LocalQuranWordTracker for dynamic Tarteel-style word-by-word highlighting & correction.
- * - Zero Firebase, zero Gemini API, zero API keys required.
+ * 100% offline, zero-cloud Live Quran Teacher repository powered by:
+ * - Direct AudioRecord 16 kHz mono PCM16 capture (no flaky Android SpeechRecognizer!)
+ * - Quantized Apache-2.0 tarteel-ai/whisper-base-ar-quran running via Microsoft ONNX Runtime
+ * - 3-tier LocalQuranWordTracker (Recognized / Omitted / Wrong Word / Harakat Warning + Self-Correction)
+ *
+ * Guarantees clear, explicit session states (never silently resets to Idle on failure).
  */
 class LiveRecitationRepositoryImpl(
     private val quranRepository: QuranRepository,
     private val learningProgressRepository: LearningProgressRepository,
-    private val localSpeechEngine: AndroidOnDeviceArabicSpeechEngine,
+    private val audioRecorder: AndroidStreamingAudioRecorder,
+    private val whisperModelManager: WhisperModelManager,
+    private val whisperOnnxEngine: WhisperOnnxEngine,
     private val referenceRecitationProvider: ReferenceRecitationProvider,
     private val guidanceEngine: AITeacherConversationEngine,
     private val wordTracker: LocalQuranWordTracker = LocalQuranWordTracker()
@@ -56,19 +64,68 @@ class LiveRecitationRepositoryImpl(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val _session = MutableStateFlow(LiveRecitationSessionSnapshot())
+    private val _session = MutableStateFlow(
+        LiveRecitationSessionSnapshot(
+            connectionStatusTr = "Hazır • Whisper Base Kur’an (Çevrimdışı Sinir Ağı)",
+            analyzedByModelName = WhisperModelManager.MODEL_DISPLAY_NAME_TR
+        )
+    )
     override val session: StateFlow<LiveRecitationSessionSnapshot> = _session.asStateFlow()
+    override val whisperModelState: StateFlow<WhisperModelState> = whisperModelManager.state
 
     private var telemetryJob: Job? = null
-    private var transcriptJob: Job? = null
-    private var engineStateJob: Job? = null
+    private var recorderStateJob: Job? = null
+    private var partialSnapshotJob: Job? = null
+    private var finalSegmentJob: Job? = null
     private var surahsObserverJob: Job? = null
     private var cachedSurahsObserverJob: Job? = null
+    private var startJob: Job? = null
     private var guidanceJob: Job? = null
+    private var partialInferenceJob: Job? = null
+    private var pendingFinalizeAfterSegment = false
 
     init {
-        observeLocalSpeechStreams()
+        observeRecorderAndAudioStreams()
         observeSurahCatalog()
+        observeModelState()
+    }
+
+    override fun downloadWhisperModel() {
+        clearError()
+        whisperModelManager.downloadModel()
+    }
+
+    override fun cancelWhisperModelDownload() {
+        whisperModelManager.cancelDownload()
+    }
+
+    override fun deleteWhisperModel() {
+        stopSession(logPracticeIfEligible = false)
+        whisperModelManager.deleteModel()
+    }
+
+    override fun refreshWhisperModelStatus() {
+        whisperModelManager.refreshStatus()
+    }
+
+    private fun observeModelState() {
+        scope.launch {
+            whisperModelManager.state.collect { modelState ->
+                if (_session.value.sessionState == RecitationSessionState.Idle) {
+                    val status = when (modelState) {
+                        WhisperModelState.Checking -> "Sinir ağı modeli kontrol ediliyor..."
+                        is WhisperModelState.NotDownloaded -> "Kurulum Gerekli • Whisper Kur’an Modeli (~${modelState.estimatedSizeMb} MB)"
+                        is WhisperModelState.Downloading -> {
+                            val pct = (modelState.progressFraction * 100).toInt()
+                            "Model İndiriliyor (%$pct) • ${modelState.currentFileLabelTr}"
+                        }
+                        is WhisperModelState.Ready -> "Hazır • Whisper Base Kur’an (Çevrimdışı • ${modelState.totalSizeMb} MB)"
+                        is WhisperModelState.Error -> "Model Hatası • Tekrar deneyin"
+                    }
+                    _session.update { it.copy(connectionStatusTr = status) }
+                }
+            }
+        }
     }
 
     private fun observeSurahCatalog() {
@@ -84,9 +141,9 @@ class LiveRecitationRepositoryImpl(
         }
     }
 
-    private fun observeLocalSpeechStreams() {
+    private fun observeRecorderAndAudioStreams() {
         telemetryJob = scope.launch {
-            localSpeechEngine.telemetry.collect { telemetry ->
+            audioRecorder.telemetry.collect { telemetry ->
                 if (_session.value.sessionState.isActiveCapture) {
                     _session.update {
                         it.copy(
@@ -99,19 +156,27 @@ class LiveRecitationRepositoryImpl(
             }
         }
 
-        engineStateJob = scope.launch {
-            localSpeechEngine.state.collect { engineState ->
-                when (engineState) {
-                    is LocalSpeechEngineState.Error -> {
+        recorderStateJob = scope.launch {
+            audioRecorder.state.collect { recState ->
+                when (recState) {
+                    is StreamingRecorderState.Error -> {
                         _session.update {
                             it.copy(
-                                sessionState = RecitationSessionState.Error(engineState.messageTr),
-                                lastErrorMessageTr = engineState.messageTr,
-                                connectionStatusTr = "Ses Tanıma Hatası"
+                                sessionState = RecitationSessionState.Error(recState.messageTr),
+                                lastErrorMessageTr = recState.messageTr,
+                                connectionStatusTr = "Mikrofon Hatası"
                             )
                         }
                     }
-                    LocalSpeechEngineState.Paused -> {
+                    StreamingRecorderState.Recording -> {
+                        _session.update {
+                            it.copy(
+                                sessionState = RecitationSessionState.Listening,
+                                connectionStatusTr = "Dinliyor • Whisper Base Kur’an (Çevrimdışı)"
+                            )
+                        }
+                    }
+                    StreamingRecorderState.Paused -> {
                         _session.update {
                             it.copy(
                                 sessionState = RecitationSessionState.Paused,
@@ -119,104 +184,166 @@ class LiveRecitationRepositoryImpl(
                             )
                         }
                     }
-                    is LocalSpeechEngineState.Listening -> {
-                        _session.update {
-                            val label = if (engineState.isOnDevice) {
-                                "Canlı Dinliyor • Cihaz İçi Model (Çevrimdışı)"
-                            } else {
-                                "Canlı Dinliyor • Yerel Tercihli Tanıma (ar-SA)"
-                            }
-                            it.copy(
-                                sessionState = RecitationSessionState.Listening,
-                                connectionStatusTr = label
-                            )
-                        }
-                    }
-                    LocalSpeechEngineState.Starting -> {
-                        _session.update {
-                            it.copy(
-                                sessionState = RecitationSessionState.Connecting,
-                                connectionStatusTr = "Mikrofon ve Arapça model hazırlanıyor..."
-                            )
-                        }
-                    }
-                    LocalSpeechEngineState.Idle -> Unit
+                    StreamingRecorderState.Idle -> Unit
                 }
             }
         }
 
-        transcriptJob = scope.launch {
-            localSpeechEngine.transcripts.collect { event ->
-                handleTranscriptEvent(event)
+        // Non-destructive rolling snapshots every ~2s while reciting (single-flight worker)
+        partialSnapshotJob = scope.launch {
+            audioRecorder.partialSnapshots.collect { snapshot ->
+                if (!_session.value.sessionState.isActiveCapture) return@collect
+                if (partialInferenceJob?.isActive == true) return@collect // skip busy frame; next rolling chunk covers it
+                partialInferenceJob = launch {
+                    processAudioSegment(segment = snapshot, isFinal = false)
+                }
+            }
+        }
+
+        // Clean full-utterance segments cut at natural waqf pauses or explicit Ayah submit
+        finalSegmentJob = scope.launch {
+            audioRecorder.segments.collect { segment ->
+                partialInferenceJob?.cancel()
+                partialInferenceJob = null
+                _session.update { it.copy(pendingQueueCount = it.pendingQueueCount + 1) }
+                try {
+                    processAudioSegment(segment = segment, isFinal = true)
+                } finally {
+                    _session.update { it.copy(pendingQueueCount = (it.pendingQueueCount - 1).coerceAtLeast(0)) }
+                }
+                if (pendingFinalizeAfterSegment) {
+                    pendingFinalizeAfterSegment = false
+                    finalizeRangeRecitation(_session.value.lastScorePercent)
+                }
             }
         }
     }
 
-    private fun handleTranscriptEvent(event: LocalSpeechTranscriptEvent) {
+    private suspend fun processAudioSegment(segment: AudioSegment, isFinal: Boolean) {
         val snap = _session.value
         if (snap.alignedWords.isEmpty()) return
+        if (segment.isLikelyNoise && !isFinal) return
 
-        val update = wordTracker.processTranscript(
-            utteranceId = event.utteranceId,
-            transcriptArabic = event.transcriptArabic,
-            isFinal = event.isFinal,
-            words = snap.alignedWords,
-            timestampSeconds = snap.elapsedSeconds
-        )
-
-        val nextAyahIdx = snap.selectedAyahs
-            .indexOfFirst { it.numberInSurah == update.currentAyahNumber }
-            .takeIf { it >= 0 } ?: snap.currentAyahIndex
-
-        val shouldCompleteAyah = snap.captureMode == RecitationCaptureMode.AYAH_BY_AYAH &&
-            snap.currentAyah?.numberInSurah != update.currentAyahNumber &&
-            update.newlyRecognizedCount > 0
-
-        _session.update { current ->
-            val combinedFindings = if (update.newFindings.isNotEmpty()) {
-                (update.newFindings + current.findings).take(50)
-            } else {
-                current.findings
+        if (isFinal) {
+            _session.update {
+                it.copy(
+                    sessionState = RecitationSessionState.AnalyzingSegment,
+                    connectionStatusTr = "Sinir ağı ayeti analiz ediyor..."
+                )
             }
-            current.copy(
-                alignedWords = update.updatedWords,
-                currentAyahIndex = if (snap.captureMode == RecitationCaptureMode.CONTINUOUS_VAD) nextAyahIdx else current.currentAyahIndex,
-                currentWordGlobalIndex = update.currentWordGlobalIndex,
-                processedSegmentCount = current.processedSegmentCount + if (event.isFinal) 1 else 0,
-                findings = combinedFindings,
-                lastHeardTranscriptArabic = event.transcriptArabic,
-                lastScorePercent = update.scorePercent,
-                analyzedByModelName = guidanceEngine.engineNameTr,
-                lastResultWasClear = update.completedRange && combinedFindings.none { it.category.isConfirmedMistake },
-                lastResultSummaryTr = if (update.completedRange) {
-                    "Maşallah, seçili ayet aralığı tamamlandı! Doğruluk: %${update.scorePercent ?: 100}"
-                } else current.lastResultSummaryTr
-            )
         }
 
-        if (update.completedRange || shouldCompleteAyah) {
-            finalizeRangeRecitation(update.scorePercent)
+        val result = whisperOnnxEngine.transcribePcm16(
+            pcmBytes = segment.pcm16kMonoBytes,
+            maxNewTokens = if (isFinal) 112 else 64
+        )
+
+        result.onSuccess { transcription ->
+            val arabic = transcription.textArabic.trim()
+            if (arabic.isBlank()) {
+                if (isFinal && _session.value.sessionState == RecitationSessionState.AnalyzingSegment && !pendingFinalizeAfterSegment) {
+                    _session.update {
+                        it.copy(
+                            sessionState = RecitationSessionState.Listening,
+                            connectionStatusTr = "Dinliyor • Ses algılanmadı, okuyabilirsiniz"
+                        )
+                    }
+                }
+                return@onSuccess
+            }
+
+            // Both rolling partial snapshots and final VAD/submit segment for this utterance share the exact same utteranceId
+            val utteranceId = segment.segmentIndex + 1
+
+            val update = wordTracker.processTranscript(
+                utteranceId = utteranceId,
+                transcriptArabic = arabic,
+                isFinal = isFinal,
+                words = _session.value.alignedWords,
+                timestampSeconds = _session.value.elapsedSeconds
+            )
+
+            val currentSnap = _session.value
+            val nextAyahIdx = currentSnap.selectedAyahs
+                .indexOfFirst { it.numberInSurah == update.currentAyahNumber }
+                .takeIf { it >= 0 } ?: currentSnap.currentAyahIndex
+
+            val shouldAutoFinish = isFinal && (update.completedRange ||
+                (currentSnap.captureMode == RecitationCaptureMode.AYAH_BY_AYAH &&
+                    currentSnap.currentAyah?.numberInSurah != update.currentAyahNumber &&
+                    update.newlyRecognizedCount > 0))
+
+            _session.update { cur ->
+                val combinedFindings = if (update.newFindings.isNotEmpty()) {
+                    (update.newFindings + cur.findings).take(50)
+                } else {
+                    cur.findings
+                }
+                val newState = when {
+                    pendingFinalizeAfterSegment || shouldAutoFinish -> cur.sessionState
+                    isFinal && cur.sessionState == RecitationSessionState.AnalyzingSegment -> RecitationSessionState.Listening
+                    else -> cur.sessionState
+                }
+                cur.copy(
+                    sessionState = newState,
+                    alignedWords = update.updatedWords,
+                    currentAyahIndex = if (cur.captureMode == RecitationCaptureMode.CONTINUOUS_VAD) nextAyahIdx else cur.currentAyahIndex,
+                    currentWordGlobalIndex = update.currentWordGlobalIndex,
+                    processedSegmentCount = cur.processedSegmentCount + if (isFinal) 1 else 0,
+                    findings = combinedFindings,
+                    lastHeardTranscriptArabic = arabic,
+                    lastScorePercent = update.scorePercent,
+                    lastFailedSegment = null,
+                    analyzedByModelName = "${WhisperModelManager.MODEL_DISPLAY_NAME_TR} (${transcription.latencyMs} ms)",
+                    lastResultWasClear = update.completedRange && combinedFindings.none { it.category.isConfirmedMistake },
+                    lastResultSummaryTr = if (update.completedRange) {
+                        "Maşallah, seçili ayet aralığı tamamlandı! Doğruluk: %${update.scorePercent ?: 100}"
+                    } else cur.lastResultSummaryTr,
+                    connectionStatusTr = if (newState == RecitationSessionState.Listening) {
+                        "Dinliyor • Whisper Base Kur’an (${transcription.latencyMs} ms)"
+                    } else cur.connectionStatusTr
+                )
+            }
+
+            if (shouldAutoFinish) {
+                finalizeRangeRecitation(update.scorePercent)
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            val msg = err.message ?: "Yapay sinir ağı ses analizi sırasında hata oluştu."
+            if (isFinal) {
+                audioRecorder.stop(emitTail = false)
+                _session.update {
+                    it.copy(
+                        sessionState = RecitationSessionState.Error(msg),
+                        lastFailedSegment = segment,
+                        lastErrorMessageTr = msg,
+                        connectionStatusTr = "Analiz Hatası"
+                    )
+                }
+            }
         }
     }
 
     private fun finalizeRangeRecitation(scorePercent: Int?) {
-        localSpeechEngine.stop()
+        partialInferenceJob?.cancel()
+        audioRecorder.stop(emitTail = false)
         val snap = _session.value
         val activeAyah = snap.currentAyah
         val hasMistakes = snap.mistakeCount > 0
-        val celebration = if (!hasMistakes && activeAyah != null) {
+        val celebration = if (!hasMistakes && snap.cautionCount == 0 && activeAyah != null) {
             listOf(
                 RecitationFinding(
-                    id = "loc_ok_${activeAyah.numberInSurah}_${UUID.randomUUID().toString().take(5)}",
+                    id = "nn_ok_${activeAyah.numberInSurah}_${UUID.randomUUID().toString().take(5)}",
                     timestampSeconds = snap.elapsedSeconds,
                     surahNumber = activeAyah.surahNumber,
                     ayahNumber = activeAyah.numberInSurah,
                     category = FindingCategory.CORRECT_RECITATION,
-                    confidenceLabelTr = "Yerel Kelime Eşleşme",
+                    confidenceLabelTr = "Sinir Ağı Doğrulama",
                     titleTr = "${snap.surahNameTr} Okuması Tamamlandı",
-                    explanationTr = "Tüm kelimeler yerel takip motoru tarafından doğrulandı (%${scorePercent ?: 100}).",
+                    explanationTr = "Tüm kelimeler Whisper Kur’an sinir ağı modeli tarafından doğrulandı (%${scorePercent ?: 100}).",
                     correctionTipTr = "Harika! Bir sonraki ayete veya sureye geçebilirsiniz.",
-                    sourceLabelTr = guidanceEngine.engineNameTr,
+                    sourceLabelTr = WhisperModelManager.MODEL_DISPLAY_NAME_TR,
                     isMockData = false
                 )
             )
@@ -228,13 +355,16 @@ class LiveRecitationRepositoryImpl(
                 decibels = 0f,
                 telemetryLevels = List(28) { 0.06f },
                 findings = (celebration + current.findings).take(50),
-                lastResultWasClear = !hasMistakes,
-                lastResultSummaryTr = if (!hasMistakes) {
-                    "Maşallah, temiz ve doğru okudunuz! (%${scorePercent ?: 100})"
-                } else {
-                    "${current.mistakeCount} hata/atlama bulundu. Kırmızı kelimelere dokunup tekrar deneyebilirsiniz."
+                lastResultWasClear = !hasMistakes && current.cautionCount == 0,
+                lastResultSummaryTr = when {
+                    !hasMistakes && current.cautionCount == 0 ->
+                        "Maşallah, temiz ve doğru okudunuz! (%${scorePercent ?: 100})"
+                    !hasMistakes ->
+                        "${current.cautionCount} hareke/telaffuz uyarısı var (%${scorePercent ?: 100}). Sarı kelimeleri kontrol edin."
+                    else ->
+                        "${current.mistakeCount} hata/atlama ve ${current.cautionCount} uyarı bulundu. Kırmızı kelimelere dokunup tekrar deneyebilirsiniz."
                 },
-                connectionStatusTr = "Tamamlandı • Yerel Kelime Takibi"
+                connectionStatusTr = "Tamamlandı • Whisper Base Kur’an"
             )
         }
     }
@@ -315,7 +445,7 @@ class LiveRecitationRepositoryImpl(
                 lastResultWasClear = false,
                 lastFailedSegment = null,
                 lastErrorMessageTr = null,
-                analyzedByModelName = guidanceEngine.engineNameTr,
+                analyzedByModelName = WhisperModelManager.MODEL_DISPLAY_NAME_TR,
                 teacherStreamText = "",
                 isRepeatingPassage = false,
                 repeatingAyahNumber = null
@@ -359,10 +489,37 @@ class LiveRecitationRepositoryImpl(
     override fun startSession() {
         val snap = _session.value
         if (snap.selectedAyahs.isEmpty()) {
+            val msg = "Önce çalışılacak sure ve ayet aralığı yüklenmelidir."
             _session.update {
                 it.copy(
-                    sessionState = RecitationSessionState.Error("Önce çalışılacak sure ve ayet aralığı yüklenmelidir."),
+                    sessionState = RecitationSessionState.Error(msg),
+                    lastErrorMessageTr = msg,
                     connectionStatusTr = "Ayet Verisi Eksik"
+                )
+            }
+            return
+        }
+
+        // Check neural model readiness explicitly — never silently reset!
+        if (whisperModelManager.getModelFiles() == null) {
+            val msg = "Canlı sinir ağı takibi için önce yukarıdaki karttan Whisper Kur’an modelini (~106 MB) tek seferlik indirin."
+            _session.update {
+                it.copy(
+                    sessionState = RecitationSessionState.Error(msg),
+                    lastErrorMessageTr = msg,
+                    connectionStatusTr = "Model Kurulumu Gerekli"
+                )
+            }
+            return
+        }
+
+        if (!audioRecorder.hasMicrophonePermission()) {
+            val msg = "Mikrofon izni verilmedi. Lütfen mikrofon erişimine izin verin."
+            _session.update {
+                it.copy(
+                    sessionState = RecitationSessionState.Error(msg),
+                    lastErrorMessageTr = msg,
+                    connectionStatusTr = "Mikrofon İzni Gerekli"
                 )
             }
             return
@@ -390,6 +547,7 @@ class LiveRecitationRepositoryImpl(
             }
         }
         wordTracker.reset(startGlobalIdx)
+        pendingFinalizeAfterSegment = false
 
         _session.update {
             it.copy(
@@ -403,19 +561,49 @@ class LiveRecitationRepositoryImpl(
                 lastScorePercent = null,
                 lastResultSummaryTr = null,
                 lastResultWasClear = false,
-                analyzedByModelName = guidanceEngine.engineNameTr,
+                analyzedByModelName = WhisperModelManager.MODEL_DISPLAY_NAME_TR,
                 teacherStreamText = "",
-                connectionStatusTr = "Yerel Arapça takip başlatılıyor..."
+                connectionStatusTr = "Yapay sinir ağı belleğe yükleniyor..."
             )
         }
 
-        localSpeechEngine.start()
+        startJob?.cancel()
+        startJob = scope.launch {
+            val loadRes = whisperOnnxEngine.ensureLoaded()
+            if (loadRes.isFailure) {
+                val errMsg = loadRes.exceptionOrNull()?.message
+                    ?: "Whisper ONNX modeli belleğe yüklenemedi. Modeli silip yeniden indirmeyi deneyin."
+                _session.update {
+                    it.copy(
+                        sessionState = RecitationSessionState.Error(errMsg),
+                        lastErrorMessageTr = errMsg,
+                        connectionStatusTr = "Model Yükleme Hatası"
+                    )
+                }
+                return@launch
+            }
+
+            val started = audioRecorder.start(
+                mode = _session.value.captureMode,
+                targetAyahNumber = activeAyahNumber
+            )
+            if (!started) {
+                val recErr = (audioRecorder.state.value as? StreamingRecorderState.Error)?.messageTr
+                    ?: "Mikrofon başlatılamadı. Başka bir uygulama mikrofonu kullanıyor olabilir."
+                _session.update {
+                    it.copy(
+                        sessionState = RecitationSessionState.Error(recErr),
+                        lastErrorMessageTr = recErr,
+                        connectionStatusTr = "Mikrofon Hatası"
+                    )
+                }
+            }
+        }
     }
 
     override fun pauseSession() {
-        val snap = _session.value
-        if (!snap.sessionState.isActiveCapture) return
-        localSpeechEngine.pause()
+        if (!_session.value.sessionState.isActiveCapture) return
+        audioRecorder.pause()
         _session.update {
             it.copy(
                 sessionState = RecitationSessionState.Paused,
@@ -426,24 +614,43 @@ class LiveRecitationRepositoryImpl(
 
     override fun resumeSession() {
         if (_session.value.sessionState != RecitationSessionState.Paused) return
-        localSpeechEngine.resume()
+        audioRecorder.resume()
     }
 
     override fun submitAyahRecording() {
-        val score = _session.value.lastScorePercent
-        finalizeRangeRecitation(score)
+        val snap = _session.value
+        val targetAyah = snap.currentAyah?.numberInSurah ?: snap.startAyah
+        pendingFinalizeAfterSegment = true
+        _session.update {
+            it.copy(
+                sessionState = RecitationSessionState.AnalyzingSegment,
+                connectionStatusTr = "Son kayıt sinir ağı ile değerlendiriliyor..."
+            )
+        }
+        scope.launch {
+            audioRecorder.finishAndEmit(targetAyahNumber = targetAyah)
+        }
     }
 
     override fun retryLastFailedSegment() {
+        val failed = _session.value.lastFailedSegment
         clearError()
-        startSession()
+        if (failed != null) {
+            scope.launch {
+                processAudioSegment(failed, isFinal = true)
+            }
+        } else {
+            startSession()
+        }
     }
 
     override fun stopSession(logPracticeIfEligible: Boolean) {
         val stateSnapshot = _session.value
         val elapsed = stateSnapshot.elapsedSeconds
-
-        localSpeechEngine.stop()
+        pendingFinalizeAfterSegment = false
+        startJob?.cancel()
+        partialInferenceJob?.cancel()
+        audioRecorder.stop(emitTail = false)
 
         _session.update {
             it.copy(
@@ -468,7 +675,7 @@ class LiveRecitationRepositoryImpl(
                     surahNameTurkish = stateSnapshot.surahNameTr,
                     ayahRange = "${stateSnapshot.startAyah}-${stateSnapshot.endAyah}",
                     durationMinutes = mins,
-                    notesTr = "Yerel Kur'an Takibi oturumu (${elapsed} sn, %${stateSnapshot.lastScorePercent ?: 0})"
+                    notesTr = "Whisper Kur’an Sinir Ağı oturumu (${elapsed} sn, %${stateSnapshot.lastScorePercent ?: 0})"
                 )
             }
         }
@@ -482,6 +689,7 @@ class LiveRecitationRepositoryImpl(
             if (firstWordIdx >= 0) {
                 wordTracker.jumpToWord(firstWordIdx)
             }
+            audioRecorder.updateTargetAyah(ayahNumber)
             snap.copy(
                 currentAyahIndex = idx,
                 currentWordGlobalIndex = if (firstWordIdx >= 0) firstWordIdx else snap.currentWordGlobalIndex
@@ -583,13 +791,13 @@ class LiveRecitationRepositoryImpl(
     }
 
     override fun clearError() {
-        localSpeechEngine.resetError()
+        audioRecorder.resetError()
         _session.update { snap ->
             if (snap.sessionState is RecitationSessionState.Error) {
                 snap.copy(
                     sessionState = RecitationSessionState.Idle,
                     lastErrorMessageTr = null,
-                    connectionStatusTr = "Hazır • Yerel Kelime Takibi (Çevrimdışı)"
+                    connectionStatusTr = "Hazır • Whisper Base Kur’an (Çevrimdışı)"
                 )
             } else {
                 snap.copy(dataErrorTr = null, lastErrorMessageTr = null)
@@ -600,11 +808,14 @@ class LiveRecitationRepositoryImpl(
     override fun release() {
         stopSession(logPracticeIfEligible = false)
         telemetryJob?.cancel()
-        transcriptJob?.cancel()
-        engineStateJob?.cancel()
+        recorderStateJob?.cancel()
+        partialSnapshotJob?.cancel()
+        finalSegmentJob?.cancel()
         surahsObserverJob?.cancel()
         cachedSurahsObserverJob?.cancel()
+        startJob?.cancel()
+        partialInferenceJob?.cancel()
         guidanceJob?.cancel()
-        localSpeechEngine.release()
+        whisperOnnxEngine.release()
     }
 }

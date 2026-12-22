@@ -71,6 +71,13 @@ class AndroidStreamingAudioRecorder(
     )
     val segments: SharedFlow<AudioSegment> = _segments.asSharedFlow()
 
+    private val _partialSnapshots = MutableSharedFlow<AudioSegment>(
+        replay = 0,
+        extraBufferCapacity = 2,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val partialSnapshots: SharedFlow<AudioSegment> = _partialSnapshots.asSharedFlow()
+
     private var recordJob: Job? = null
     private var audioRecord: AudioRecord? = null
     private val isPaused = AtomicBoolean(false)
@@ -180,6 +187,7 @@ class AndroidStreamingAudioRecorder(
                 repeat(28) { addLast(0.06f) }
             }
             var lastTickMs = System.currentTimeMillis()
+            var lastPartialEmitMs = lastTickMs
 
             fun flushSegment(minDurationMs: Long, forceEmitEvenIfQuiet: Boolean = false) {
                 val minBytes = (minDurationMs * bytesPerMs).toInt()
@@ -289,11 +297,36 @@ class AndroidStreamingAudioRecorder(
                     val frameMs = (readCount.toLong() * 1000L) / sampleRateHz.toLong()
                     val shouldCut = vadDecider.onFrame(db = db, frameDurationMs = frameMs)
 
+                    // Emit a non-destructive rolling snapshot every ~2.0s during active speech for real-time Whisper tracking
+                    val bufferedBytes = segmentBuffer.size()
+                    if (vadDecider.hasMeaningfulSpeech() &&
+                        bufferedBytes >= (1_200L * bytesPerMs).toInt() &&
+                        (nowMs - lastPartialEmitMs) >= 2_000L
+                    ) {
+                        lastPartialEmitMs = nowMs
+                        val partialPcm = segmentBuffer.toByteArray()
+                        val avgDbPartial = if (segmentRmsCount > 0) (segmentRmsAccumulator / segmentRmsCount).toFloat() else db.toFloat()
+                        _partialSnapshots.tryEmit(
+                            AudioSegment(
+                                segmentIndex = segmentIndex,
+                                pcm16kMonoBytes = partialPcm,
+                                wavBytes = ByteArray(0),
+                                durationMs = (partialPcm.size / bytesPerMs).coerceAtLeast(1L),
+                                startOffsetSeconds = segmentStartOffsetSec,
+                                rmsDecibels = avgDbPartial,
+                                isLikelyNoise = false,
+                                targetAyahNumber = activeTargetAyah.get().takeIf { it > 0 }
+                            )
+                        )
+                    }
+
                     if (currentMode == RecitationCaptureMode.CONTINUOUS_VAD) {
                         if (shouldCut && vadDecider.hasMeaningfulSpeech()) {
                             flushSegment(minDurationMs = 900L)
+                            lastPartialEmitMs = nowMs
                         } else if (segmentBuffer.size() >= (15_000L * bytesPerMs).toInt()) {
                             flushSegment(minDurationMs = 900L)
+                            lastPartialEmitMs = nowMs
                         }
                     } else {
                         // AYAH_BY_AYAH safety cap so inline WAV stays far below 20 MB

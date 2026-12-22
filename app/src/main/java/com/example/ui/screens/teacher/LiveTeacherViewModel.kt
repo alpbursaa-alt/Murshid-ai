@@ -2,6 +2,7 @@ package com.example.ui.screens.teacher
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.engine.WhisperModelState
 import com.example.domain.engine.AudioPlaybackState
 import com.example.domain.engine.ReferenceAudioPlayer
 import com.example.domain.model.LiveRecitationSessionSnapshot
@@ -20,10 +21,24 @@ class LiveTeacherViewModel(
 ) : ViewModel() {
 
     val session: StateFlow<LiveRecitationSessionSnapshot> = liveRecitationRepository.session
+    val whisperModelState: StateFlow<WhisperModelState> = liveRecitationRepository.whisperModelState
     val playbackState: StateFlow<AudioPlaybackState> = referenceAudioPlayer.playbackState
 
     private val _noticeMessageTr = MutableStateFlow<String?>(null)
     val noticeMessageTr: StateFlow<String?> = _noticeMessageTr.asStateFlow()
+
+    fun downloadWhisperModel() {
+        liveRecitationRepository.downloadWhisperModel()
+    }
+
+    fun cancelWhisperModelDownload() {
+        liveRecitationRepository.cancelWhisperModelDownload()
+    }
+
+    fun deleteWhisperModel() {
+        liveRecitationRepository.deleteWhisperModel()
+        _noticeMessageTr.value = "Whisper Kur’an modeli cihazdan silindi."
+    }
 
     init {
         viewModelScope.launch {
