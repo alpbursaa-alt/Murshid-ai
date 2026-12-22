@@ -3,48 +3,54 @@ package com.example.data.engine
 import com.example.data.local.dao.QuranDao
 import com.example.domain.engine.ReferenceRecitationProvider
 import com.example.domain.model.AlignedQuranWord
+import com.example.domain.model.QuranReciters
 import com.example.domain.model.RecitationReference
 import com.example.domain.model.WordAlignmentStatus
 import com.example.domain.model.WordAssessment
+import com.example.domain.repository.SettingsRepository
+import kotlinx.coroutines.flow.first
 
 /**
- * Room-backed reference recitation metadata provider.
- * Resolves verified audio URLs / local URIs from RecitationReferenceEntity or AyahEntity.
+ * Reference recitation provider backed by the user's selected QuranReciter (EveryAyah CDN)
+ * with Room local-file fallback when verified local recordings exist.
  */
 class RoomReferenceRecitationProvider(
-    private val quranDao: QuranDao
+    private val quranDao: QuranDao,
+    private val settingsRepository: SettingsRepository? = null
 ) : ReferenceRecitationProvider {
 
     override suspend fun getReferenceForAyah(
         surahNumber: Int,
         ayahNumber: Int
     ): RecitationReference? {
-        val refs = quranDao.getRecitationReferencesForAyah(surahNumber, ayahNumber)
-        val preferred = refs.firstOrNull()
-        if (preferred != null) {
+        val localRefs = quranDao.getRecitationReferencesForAyah(surahNumber, ayahNumber)
+        val localFile = localRefs.firstOrNull { it.isLocalFile }
+        if (localFile != null) {
             return RecitationReference(
-                id = preferred.id,
-                reciterId = preferred.reciterId,
-                reciterNameTr = preferred.reciterNameTr,
-                surahNumber = preferred.surahNumber,
-                ayahNumber = preferred.ayahNumber,
-                audioUri = preferred.audioUri,
-                isLocalFile = preferred.isLocalFile,
-                durationMs = preferred.durationMs,
-                bitrateKbps = preferred.bitrateKbps,
-                sourceLabel = preferred.sourceLabel
+                id = localFile.id,
+                reciterId = localFile.reciterId,
+                reciterNameTr = localFile.reciterNameTr,
+                surahNumber = localFile.surahNumber,
+                ayahNumber = localFile.ayahNumber,
+                audioUri = localFile.audioUri,
+                isLocalFile = true,
+                durationMs = localFile.durationMs,
+                bitrateKbps = localFile.bitrateKbps,
+                sourceLabel = localFile.sourceLabel
             )
         }
-        val ayah = quranDao.getAyah(surahNumber, ayahNumber) ?: return null
-        val fallbackUrl = ayah.audioUrl?.takeIf { it.isNotBlank() } ?: return null
+
+        val reciterId = runCatching { settingsRepository?.preferences?.first()?.selectedReciterId }.getOrNull()
+        val reciter = QuranReciters.byId(reciterId)
         return RecitationReference(
-            reciterId = "default_ref",
-            reciterNameTr = "Mişârî Râşid el-Afâsî",
+            reciterId = reciter.id,
+            reciterNameTr = reciter.nameTr,
             surahNumber = surahNumber,
             ayahNumber = ayahNumber,
-            audioUri = fallbackUrl,
+            audioUri = reciter.buildAyahAudioUrl(surahNumber, ayahNumber),
             isLocalFile = false,
-            sourceLabel = "Islamic Network CDN (Al Quran Cloud)"
+            bitrateKbps = reciter.bitrateKbps,
+            sourceLabel = "EveryAyah CDN (${reciter.styleTr})"
         )
     }
 

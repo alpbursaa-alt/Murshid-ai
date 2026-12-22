@@ -401,7 +401,7 @@ fun LiveTeacherScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (isAnalyzing) "Firebase AI analiz ediyor…"
+                                    text = if (isAnalyzing) "Özet hazırlanıyor…"
                                     else "${session.elapsedSeconds} sn • ${session.decibels.toInt()} dB",
                                     style = MaterialTheme.typography.labelLarge,
                                     color = MaterialTheme.colorScheme.onSurface
@@ -457,9 +457,9 @@ fun LiveTeacherScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         if (session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH) {
-                                            "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Oku ve Kontrol Et"
+                                            "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Canlı Oku"
                                         } else {
-                                            "Kesintisiz Dinlemeyi Başlat"
+                                            "Canlı Takibi Başlat (Çevrimdışı)"
                                         }
                                     )
                                 }

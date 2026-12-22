@@ -184,7 +184,7 @@ fun QuranVerseCard(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Meâl: Diyanet İşleri Başkanlığı",
+                    text = "Meâl: Türkiye Diyanet Vakfı (Ayet Bazlı)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
                 )

@@ -10,6 +10,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.domain.model.AppPreferences
+import com.example.domain.model.QuranReciters
 import com.example.domain.model.ThemeMode
 import com.example.domain.repository.SettingsRepository
 import kotlinx.coroutines.flow.Flow
@@ -28,6 +29,7 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         val LAST_SURAH_NAME = stringPreferencesKey("last_read_surah_name")
         val USER_NAME = stringPreferencesKey("user_name")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+        val SELECTED_RECITER_ID = stringPreferencesKey("selected_reciter_id")
     }
 
     override val preferences: Flow<AppPreferences> = context.murshidDataStore.data.map { prefs ->
@@ -41,7 +43,8 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             lastReadAyahNumber = prefs[Keys.LAST_AYAH] ?: 1,
             lastReadSurahNameTr = prefs[Keys.LAST_SURAH_NAME] ?: "Fâtiha",
             userName = prefs[Keys.USER_NAME].orEmpty(),
-            hasCompletedOnboarding = prefs[Keys.ONBOARDING_COMPLETED] ?: false
+            hasCompletedOnboarding = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
+            selectedReciterId = QuranReciters.byId(prefs[Keys.SELECTED_RECITER_ID]).id
         )
     }
 
@@ -78,6 +81,13 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
     override suspend fun setOnboardingCompleted(completed: Boolean) {
         context.murshidDataStore.edit {
             it[Keys.ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    override suspend fun setSelectedReciterId(reciterId: String) {
+        val validId = QuranReciters.byId(reciterId).id
+        context.murshidDataStore.edit {
+            it[Keys.SELECTED_RECITER_ID] = validId
         }
     }
 }

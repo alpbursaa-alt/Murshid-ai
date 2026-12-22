@@ -63,5 +63,6 @@ data class AppPreferences(
     val lastReadAyahNumber: Int = 1,
     val lastReadSurahNameTr: String = "Fâtiha",
     val userName: String = "",
-    val hasCompletedOnboarding: Boolean = false
+    val hasCompletedOnboarding: Boolean = false,
+    val selectedReciterId: String = QuranReciters.DEFAULT_RECITER_ID
 )

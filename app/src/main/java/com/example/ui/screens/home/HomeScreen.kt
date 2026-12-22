@@ -89,14 +89,14 @@ fun HomeScreen(
             QuickModuleItem(
                 route = MurshidRoutes.QURAN,
                 titleTr = "Kur'an Kütüphanesi",
-                subtitleTr = "114 sure başlığı, Osmânî hat, Diyanet meâli ve sesli tilavet",
+                subtitleTr = "114 sure, çoklu kâri seçimi, Osmânî hat ve ayet bazlı TDV meâli",
                 icon = Icons.AutoMirrored.Outlined.MenuBook,
                 status = FeatureStatus.IMPLEMENTED
             ),
             QuickModuleItem(
                 route = MurshidRoutes.TEACHER,
                 titleTr = "Canlı Kur'an Hocası",
-                subtitleTr = "Gerçek zamanlı kelime vurgusu ve Firebase AI Logic rehberliği",
+                subtitleTr = "Çevrimdışı, gerçek zamanlı kelime takibi ve anlık hata düzeltme",
                 icon = Icons.Outlined.Mic,
                 status = FeatureStatus.IMPLEMENTED
             ),

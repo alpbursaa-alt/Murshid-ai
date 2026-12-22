@@ -26,6 +26,8 @@ import com.example.domain.model.WordBlankQuestion
 import com.example.domain.repository.LearningProgressRepository
 import com.example.domain.repository.MemorizationRepository
 import com.example.domain.repository.QuranRepository
+import com.example.domain.repository.SettingsRepository
+import com.example.domain.model.QuranReciters
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -85,7 +87,8 @@ class MemorizationViewModel(
     private val memorizationRepository: MemorizationRepository,
     private val learningProgressRepository: LearningProgressRepository,
     private val referenceAudioPlayer: ReferenceAudioPlayer,
-    private val srsEngine: SpacedRepetitionEngine = SpacedRepetitionEngine()
+    private val srsEngine: SpacedRepetitionEngine = SpacedRepetitionEngine(),
+    private val settingsRepository: SettingsRepository? = null
 ) : ViewModel() {
 
     val surahs: StateFlow<List<Surah>> = quranRepository.observeSurahs()
@@ -608,14 +611,14 @@ class MemorizationViewModel(
 
     fun playReferenceAudio(ayah: Ayah? = _uiState.value.currentAyah) {
         val target = ayah ?: return
-        val url = target.audioUrl?.takeIf { it.isNotBlank() }
-        if (url == null) {
-            _uiState.value = _uiState.value.copy(
-                feedbackMessageTr = "Bu ayet için çevrimdışı ses dosyası bulunmuyor."
-            )
-            return
+        viewModelScope.launch {
+            val reciterId = runCatching {
+                settingsRepository?.preferences?.first()?.selectedReciterId
+            }.getOrNull()
+            val reciter = QuranReciters.byId(reciterId)
+            val url = reciter.buildAyahAudioUrl(target.surahNumber, target.numberInSurah)
+            referenceAudioPlayer.playAyah(target.globalNumber, target.surahNumber, target.numberInSurah, url)
         }
-        referenceAudioPlayer.playAyah(target.globalNumber, target.surahNumber, target.numberInSurah, url)
     }
 
     fun clearMessage() {

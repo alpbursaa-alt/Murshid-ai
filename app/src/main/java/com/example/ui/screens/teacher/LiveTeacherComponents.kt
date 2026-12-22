@@ -611,7 +611,7 @@ internal fun AlignedAyahDisplayCard(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "Kayıtta Duyulan Okuma (AI Transkript)",
+                            text = "Algılanan Okuma (Cihaz İçi)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

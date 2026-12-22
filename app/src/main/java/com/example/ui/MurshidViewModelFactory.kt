@@ -46,7 +46,8 @@ class MurshidViewModelFactory(
                 memorizationRepository = container.memorizationRepository,
                 learningProgressRepository = container.learningProgressRepository,
                 referenceAudioPlayer = container.referenceAudioPlayer,
-                srsEngine = container.spacedRepetitionEngine
+                srsEngine = container.spacedRepetitionEngine,
+                settingsRepository = container.settingsRepository
             ) as T
 
             modelClass.isAssignableFrom(ProgressViewModel::class.java) -> ProgressViewModel(

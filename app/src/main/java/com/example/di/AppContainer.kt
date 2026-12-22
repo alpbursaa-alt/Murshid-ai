@@ -3,9 +3,9 @@ package com.example.di
 import android.content.Context
 import androidx.room.Room
 import com.example.data.engine.AndroidMicrophoneMonitor
+import com.example.data.engine.AndroidOnDeviceArabicSpeechEngine
 import com.example.data.engine.AndroidReferenceAudioPlayer
-import com.example.data.engine.AndroidStreamingAudioRecorder
-import com.example.data.engine.FirebaseAiTeacherConversationEngine
+import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PlannedQuranAiTeacher
 import com.example.data.engine.RoomReferenceRecitationProvider
 import com.example.data.importer.JsonQuranDatasetImporter
@@ -119,20 +119,20 @@ class AppContainer(context: Context) {
     }
 
     val referenceRecitationProvider: ReferenceRecitationProvider by lazy {
-        RoomReferenceRecitationProvider(database.quranDao())
+        RoomReferenceRecitationProvider(database.quranDao(), settingsRepository)
     }
 
-    val streamingAudioRecorder: AndroidStreamingAudioRecorder by lazy {
-        AndroidStreamingAudioRecorder(appContext)
+    val localArabicSpeechEngine: AndroidOnDeviceArabicSpeechEngine by lazy {
+        AndroidOnDeviceArabicSpeechEngine(appContext)
     }
 
     val liveRecitationRepository: LiveRecitationRepository by lazy {
         LiveRecitationRepositoryImpl(
             quranRepository = quranRepository,
             learningProgressRepository = learningProgressRepository,
-            audioRecorder = streamingAudioRecorder,
+            localSpeechEngine = localArabicSpeechEngine,
             referenceRecitationProvider = referenceRecitationProvider,
-            realTeacherEngine = FirebaseAiTeacherConversationEngine()
+            guidanceEngine = LocalTeacherGuidanceEngine()
         )
     }
 }

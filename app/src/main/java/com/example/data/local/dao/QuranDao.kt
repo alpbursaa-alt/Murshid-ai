@@ -118,6 +118,9 @@ interface QuranDao {
     @Query("SELECT * FROM dataset_metadata WHERE id = 1 LIMIT 1")
     fun observeDatasetMetadata(): Flow<DatasetMetadataEntity?>
 
+    @Query("SELECT * FROM dataset_metadata WHERE id = 1 LIMIT 1")
+    suspend fun getDatasetMetadata(): DatasetMetadataEntity?
+
     // User Bookmarks
     @Query("SELECT * FROM user_bookmarks ORDER BY createdAtMillis DESC")
     fun observeBookmarks(): Flow<List<UserBookmarkEntity>>

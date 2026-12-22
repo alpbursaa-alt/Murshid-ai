@@ -35,6 +35,8 @@ class QuranRepositoryImpl(
     private val datasetImporter: JsonQuranDatasetImporter
 ) : QuranRepository {
 
+    private val vakfiRefreshedSurahs = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+
     override fun observeSurahs(): Flow<List<Surah>> =
         quranDao.observeSurahs().map { entities -> entities.map { it.toDomain() } }
 
@@ -77,7 +79,10 @@ class QuranRepositoryImpl(
     ): DataResult<List<Ayah>> = withContext(Dispatchers.IO) {
         try {
             val cached = quranDao.getAyahsOnce(surahNumber)
-            if (!forceRefresh && cached.isNotEmpty()) {
+            val meta = quranDao.getDatasetMetadata()
+            val hasPerAyahMeal = meta?.sourceName?.contains("tr.vakfi") == true ||
+                surahNumber in vakfiRefreshedSurahs
+            if (!forceRefresh && cached.isNotEmpty() && (hasPerAyahMeal || surahNumber == 1)) {
                 return@withContext DataResult.Success(cached.map { it.toDomain() }, isFromCache = true)
             }
 
@@ -166,6 +171,7 @@ class QuranRepositoryImpl(
             if (refEntities.isNotEmpty()) {
                 quranDao.insertRecitationReferences(refEntities)
             }
+            vakfiRefreshedSurahs.add(surahNumber)
             DataResult.Success(ayahEntities.map { it.toDomain() }, isFromCache = false)
         } catch (e: Exception) {
             val fallback = quranDao.getAyahsOnce(surahNumber)
@@ -293,8 +299,10 @@ class QuranRepositoryImpl(
             }
 
             val surahName = TurkishSurahMetadata.turkishName(surahNum, "Sure $surahNum")
+            val existingMetaSource = quranDao.getDatasetMetadata()?.sourceName.orEmpty()
+            val needsMealUpgrade = !existingMetaSource.contains("tr.vakfi") && surahNum !in vakfiRefreshedSurahs
             val cachedAyahs = quranDao.getAyahsOnce(surahNum)
-            if (cachedAyahs.isNotEmpty()) {
+            if (cachedAyahs.isNotEmpty() && !needsMealUpgrade) {
                 skippedCount++
                 alreadyCached.add(surahNum)
                 onProgress(
@@ -355,13 +363,13 @@ class QuranRepositoryImpl(
             quranDao.upsertDatasetMetadata(
                 com.example.data.local.entity.DatasetMetadataEntity(
                     id = 1,
-                    datasetId = if (isComplete) "alquran_cloud_full_114" else "alquran_cloud_partial_$finalSurahCount",
+                    datasetId = if (isComplete) "alquran_cloud_full_114_vakfi" else "alquran_cloud_partial_${finalSurahCount}_vakfi",
                     datasetLabelTr = if (isComplete) {
-                        "Tam Kur'an Veritabanı (Diyanet + Osmânî)"
+                        "Tam Kur'an Veritabanı (TDV + Osmânî)"
                     } else {
                         "Çevrimdışı Önbellek ($finalSurahCount / 114 Sure)"
                     },
-                    sourceName = "Al Quran Cloud (quran-uthmani + tr.diyanet)",
+                    sourceName = "Al Quran Cloud (quran-uthmani + tr.vakfi)",
                     isTestDataset = !isComplete,
                     lastImportedAtMillis = System.currentTimeMillis()
                 )

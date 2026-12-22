@@ -1,0 +1,344 @@
+package com.example.data.engine
+
+import com.example.domain.model.AlignedQuranWord
+import com.example.domain.model.FindingCategory
+import com.example.domain.model.RecitationFinding
+import com.example.domain.model.WordAlignmentStatus
+import java.util.UUID
+
+data class TrackingUpdate(
+    val updatedWords: List<AlignedQuranWord>,
+    val currentWordGlobalIndex: Int,
+    val currentAyahNumber: Int,
+    val newFindings: List<RecitationFinding>,
+    val newlyRecognizedCount: Int,
+    val scorePercent: Int?,
+    val completedRange: Boolean
+)
+
+/**
+ * Tarteel-style local streaming word-by-word Quran tracker.
+ * Processes partial and final Arabic ASR transcripts dynamically:
+ * - Highlights matched words Emerald immediately and advances the active cursor.
+ * - Uses a lookahead window (up to 4 words) to detect skipped words (Red/OMITTED) without getting stuck.
+ * - Flags substituted words (Red/WRONG_WORD) with the actual spoken Arabic word ("Duyulan").
+ * - Supports self-correction: re-reading a marked error word correctly turns it back to Emerald.
+ */
+class LocalQuranWordTracker(
+    private val exactMatchThreshold: Float = 0.78f,
+    private val closePronunciationThreshold: Float = 0.45f,
+    private val lookaheadWindow: Int = 4
+) {
+    private var cursorGlobalIndex: Int = 0
+    private var lastProcessedTokenCount: Int = 0
+    private var lastUtteranceId: Int = -1
+    private val processedFinalUtterances = mutableSetOf<Int>()
+
+    fun reset(startGlobalIndex: Int = 0) {
+        cursorGlobalIndex = startGlobalIndex.coerceAtLeast(0)
+        lastProcessedTokenCount = 0
+        lastUtteranceId = -1
+        processedFinalUtterances.clear()
+    }
+
+    fun jumpToWord(globalIndex: Int) {
+        cursorGlobalIndex = globalIndex.coerceAtLeast(0)
+        lastProcessedTokenCount = 0
+    }
+
+    /**
+     * Feeds a partial or final Arabic transcript from the on-device SpeechRecognizer.
+     * Each utterance shares an [utteranceId]; only newly appended tokens within that utterance
+     * are consumed so live partial updates never double-advance the cursor.
+     */
+    fun processTranscript(
+        utteranceId: Int,
+        transcriptArabic: String,
+        isFinal: Boolean,
+        words: List<AlignedQuranWord>,
+        timestampSeconds: Int
+    ): TrackingUpdate {
+        if (words.isEmpty()) {
+            return TrackingUpdate(words, -1, 1, emptyList(), 0, null, false)
+        }
+        if (utteranceId in processedFinalUtterances) {
+            val activeWord = words.getOrNull(cursorGlobalIndex) ?: words.last()
+            return TrackingUpdate(words, cursorGlobalIndex, activeWord.ayahNumber, emptyList(), 0, computeScore(words), cursorGlobalIndex >= words.size)
+        }
+
+        if (utteranceId != lastUtteranceId) {
+            lastUtteranceId = utteranceId
+            lastProcessedTokenCount = 0
+        }
+
+        val tokens = ArabicQuranNormalizer.tokenizeSpoken(transcriptArabic)
+        val startTokenIdx = if (tokens.size < lastProcessedTokenCount) 0 else lastProcessedTokenCount
+        val newTokens = if (startTokenIdx < tokens.size) {
+            tokens.subList(startTokenIdx, tokens.size)
+        } else {
+            emptyList()
+        }
+        lastProcessedTokenCount = tokens.size
+
+        if (isFinal) {
+            processedFinalUtterances.add(utteranceId)
+        }
+
+        if (newTokens.isEmpty()) {
+            val activeWord = words.getOrNull(cursorGlobalIndex.coerceIn(0, words.lastIndex)) ?: words.last()
+            return TrackingUpdate(
+                updatedWords = words,
+                currentWordGlobalIndex = cursorGlobalIndex.coerceAtMost(words.lastIndex),
+                currentAyahNumber = activeWord.ayahNumber,
+                newFindings = emptyList(),
+                newlyRecognizedCount = 0,
+                scorePercent = computeScore(words),
+                completedRange = cursorGlobalIndex >= words.size
+            )
+        }
+
+        val mutableWords = words.toMutableList()
+        val findings = mutableListOf<RecitationFinding>()
+        var newlyRecognized = 0
+
+        for (spokenRaw in newTokens) {
+            if (cursorGlobalIndex >= mutableWords.size) {
+                // Already finished the range; allow self-correction of last error if re-read
+                trySelfCorrectRecentWord(spokenRaw, mutableWords, lookback = 4)?.let {
+                    newlyRecognized++
+                }
+                continue
+            }
+
+            // 1) Check self-correction of the immediately previous wrong/omitted word first
+            if (cursorGlobalIndex > 0) {
+                val corrected = trySelfCorrectRecentWord(spokenRaw, mutableWords, lookback = 2)
+                if (corrected != null) {
+                    newlyRecognized++
+                    continue
+                }
+            }
+
+            // 2) Direct match against current expected word
+            val currentWord = mutableWords[cursorGlobalIndex]
+            val directSim = ArabicQuranNormalizer.similarity(currentWord.textArabicUthmani, spokenRaw)
+
+            if (directSim >= exactMatchThreshold) {
+                mutableWords[cursorGlobalIndex] = currentWord.copy(
+                    status = WordAlignmentStatus.RECOGNIZED,
+                    heardWordArabic = spokenRaw
+                )
+                newlyRecognized++
+                cursorGlobalIndex++
+                markActiveCursor(mutableWords)
+                continue
+            }
+
+            // 3) Lookahead search (up to 4 words) to detect skipped words smoothly
+            var bestJumpOffset = -1
+            var bestJumpSim = 0f
+            val maxLookahead = minOf(lookaheadWindow, mutableWords.size - 1 - cursorGlobalIndex)
+            for (offset in 1..maxLookahead) {
+                val candidate = mutableWords[cursorGlobalIndex + offset]
+                val sim = ArabicQuranNormalizer.similarity(candidate.textArabicUthmani, spokenRaw)
+                if (sim >= exactMatchThreshold && sim > bestJumpSim) {
+                    bestJumpSim = sim
+                    bestJumpOffset = offset
+                }
+            }
+
+            if (bestJumpOffset > 0) {
+                // Mark skipped word(s) as OMITTED and jump past the matched word
+                for (skipIdx in cursorGlobalIndex until (cursorGlobalIndex + bestJumpOffset)) {
+                    val skipped = mutableWords[skipIdx]
+                    mutableWords[skipIdx] = skipped.copy(
+                        status = WordAlignmentStatus.OMITTED,
+                        heardWordArabic = null
+                    )
+                    findings.add(
+                        buildOmittedFinding(
+                            word = skipped,
+                            timestampSeconds = timestampSeconds
+                        )
+                    )
+                }
+                val matchedIdx = cursorGlobalIndex + bestJumpOffset
+                val matchedWord = mutableWords[matchedIdx]
+                mutableWords[matchedIdx] = matchedWord.copy(
+                    status = WordAlignmentStatus.RECOGNIZED,
+                    heardWordArabic = spokenRaw
+                )
+                newlyRecognized++
+                cursorGlobalIndex = matchedIdx + 1
+                markActiveCursor(mutableWords)
+                continue
+            }
+
+            // 4) No exact match or lookahead jump => wrong/mispronounced word!
+            // During partial hypotheses only flag definitively on final or clearly different token
+            val isClose = directSim >= closePronunciationThreshold
+            val status = if (isClose) WordAlignmentStatus.NEEDS_ATTENTION else WordAlignmentStatus.WRONG_WORD
+            if (isFinal || !isClose) {
+                mutableWords[cursorGlobalIndex] = currentWord.copy(
+                    status = status,
+                    heardWordArabic = spokenRaw
+                )
+                findings.add(
+                    buildMismatchFinding(
+                        word = currentWord,
+                        spokenArabic = spokenRaw,
+                        isClosePronunciation = isClose,
+                        timestampSeconds = timestampSeconds
+                    )
+                )
+                if (!isFinal && isClose) {
+                    // keep cursor so next partial update can confirm it
+                } else {
+                    cursorGlobalIndex++
+                    markActiveCursor(mutableWords)
+                }
+            } else {
+                // Partial hypothesis is close to target; wait for next frame/final result
+                mutableWords[cursorGlobalIndex] = currentWord.copy(
+                    status = WordAlignmentStatus.ACTIVE,
+                    heardWordArabic = spokenRaw
+                )
+            }
+        }
+
+        val clampedIdx = cursorGlobalIndex.coerceIn(0, mutableWords.lastIndex)
+        val activeAyahNum = mutableWords[clampedIdx].ayahNumber
+
+        return TrackingUpdate(
+            updatedWords = mutableWords,
+            currentWordGlobalIndex = if (cursorGlobalIndex >= mutableWords.size) -1 else clampedIdx,
+            currentAyahNumber = activeAyahNum,
+            newFindings = findings,
+            newlyRecognizedCount = newlyRecognized,
+            scorePercent = computeScore(mutableWords),
+            completedRange = cursorGlobalIndex >= mutableWords.size
+        )
+    }
+
+    private fun trySelfCorrectRecentWord(
+        spokenRaw: String,
+        mutableWords: MutableList<AlignedQuranWord>,
+        lookback: Int
+    ): Int? {
+        val start = (cursorGlobalIndex - lookback).coerceAtLeast(0)
+        val end = (cursorGlobalIndex - 1).coerceAtMost(mutableWords.lastIndex)
+        for (i in end downTo start) {
+            val candidate = mutableWords[i]
+            val isError = candidate.status == WordAlignmentStatus.WRONG_WORD ||
+                candidate.status == WordAlignmentStatus.OMITTED ||
+                candidate.status == WordAlignmentStatus.NEEDS_ATTENTION
+            if (!isError) continue
+            if (ArabicQuranNormalizer.similarity(candidate.textArabicUthmani, spokenRaw) >= exactMatchThreshold) {
+                mutableWords[i] = candidate.copy(
+                    status = WordAlignmentStatus.RECOGNIZED,
+                    heardWordArabic = spokenRaw
+                )
+                return i
+            }
+        }
+        return null
+    }
+
+    private fun markActiveCursor(mutableWords: MutableList<AlignedQuranWord>) {
+        if (cursorGlobalIndex in mutableWords.indices) {
+            val target = mutableWords[cursorGlobalIndex]
+            if (target.status == WordAlignmentStatus.PENDING) {
+                mutableWords[cursorGlobalIndex] = target.copy(status = WordAlignmentStatus.ACTIVE)
+            }
+        }
+    }
+
+    private fun computeScore(words: List<AlignedQuranWord>): Int? {
+        val evaluated = words.filter {
+            it.status == WordAlignmentStatus.RECOGNIZED ||
+                it.status == WordAlignmentStatus.OMITTED ||
+                it.status == WordAlignmentStatus.WRONG_WORD ||
+                it.status == WordAlignmentStatus.NEEDS_ATTENTION
+        }
+        if (evaluated.isEmpty()) return null
+        val earned = evaluated.sumOf { w ->
+            when (w.status) {
+                WordAlignmentStatus.RECOGNIZED -> 1.0
+                WordAlignmentStatus.NEEDS_ATTENTION -> 0.65
+                else -> 0.0
+            }
+        }
+        return ((earned / evaluated.size.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+    }
+
+    private fun buildOmittedFinding(
+        word: AlignedQuranWord,
+        timestampSeconds: Int
+    ): RecitationFinding {
+        val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
+        return RecitationFinding(
+            id = "loc_omit_${word.ayahNumber}_${word.wordIndexInAyah}_${UUID.randomUUID().toString().take(5)}",
+            timestampSeconds = timestampSeconds,
+            surahNumber = word.surahNumber,
+            ayahNumber = word.ayahNumber,
+            wordIndex = word.wordIndexInAyah,
+            wordArabic = word.textArabicUthmani,
+            expectedWordArabic = word.textArabicUthmani,
+            heardWordArabic = null,
+            category = FindingCategory.CONFIRMED_TEXTUAL_MISTAKE,
+            confidenceLabelTr = "Yerel Kelime Eşleşme",
+            titleTr = "Atlanan Kelime (${word.ayahNumber}:${word.wordIndexInAyah})",
+            explanationTr = "Bu kelime okuma sırasında atlandı. Sonraki kelimeden takip devam etti.",
+            correctionTipTr = buildString {
+                append("Ayeti bir kelime geriden alarak '${word.textArabicUthmani}' kelimesiyle birlikte tekrar okuyun.")
+                tajweedHint?.let { append(" (${it.second})") }
+            },
+            ruleNameTr = tajweedHint?.first,
+            sourceLabelTr = "Yerel Kur'an Takip Motoru (Çevrimdışı)",
+            isMockData = false
+        )
+    }
+
+    private fun buildMismatchFinding(
+        word: AlignedQuranWord,
+        spokenArabic: String,
+        isClosePronunciation: Boolean,
+        timestampSeconds: Int
+    ): RecitationFinding {
+        val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
+        val category = if (isClosePronunciation) {
+            FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE
+        } else {
+            FindingCategory.CONFIRMED_TEXTUAL_MISTAKE
+        }
+        return RecitationFinding(
+            id = "loc_mis_${word.ayahNumber}_${word.wordIndexInAyah}_${UUID.randomUUID().toString().take(5)}",
+            timestampSeconds = timestampSeconds,
+            surahNumber = word.surahNumber,
+            ayahNumber = word.ayahNumber,
+            wordIndex = word.wordIndexInAyah,
+            wordArabic = word.textArabicUthmani,
+            expectedWordArabic = word.textArabicUthmani,
+            heardWordArabic = spokenArabic,
+            category = category,
+            confidenceLabelTr = if (isClosePronunciation) "Yakın Telaffuz Uyarısı" else "Yerel Kelime Eşleşme",
+            titleTr = if (isClosePronunciation) {
+                "Kelime Telaffuzunu Kontrol Edin"
+            } else {
+                "Farklı Kelime Okundu"
+            },
+            explanationTr = if (isClosePronunciation) {
+                "Duyulan '$spokenArabic' kelimesi beklenen '${word.textArabicUthmani}' kelimesine benziyor ancak tam eşleşmedi."
+            } else {
+                "Beklenen kelime '${word.textArabicUthmani}' iken kayıtta '$spokenArabic' duyuldu."
+            },
+            correctionTipTr = buildString {
+                append("Kâriyi dinleyerek '${word.textArabicUthmani}' kelimesini yavaşça tekrar okuyun; doğru okursanız otomatik yeşile döner.")
+                tajweedHint?.let { append(" (${it.second})") }
+            },
+            ruleNameTr = tajweedHint?.first,
+            sourceLabelTr = "Yerel Kur'an Takip Motoru (Çevrimdışı)",
+            isMockData = false
+        )
+    }
+}

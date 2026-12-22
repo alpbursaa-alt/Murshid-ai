@@ -6,14 +6,14 @@ enum class RecitationCaptureMode(
     val descriptionTr: String
 ) {
     AYAH_BY_AYAH(
-        labelTr = "Ayet Bazlı Kontrol",
+        labelTr = "Ayet Bazlı Pratik",
         shortLabelTr = "Ayet Bazlı",
-        descriptionTr = "Tek ayeti bölmeden okuyup 'Kontrol Et' dediğinizde tüm kelimeler yüksek doğrulukla incelenir."
+        descriptionTr = "Tek ayet üzerinde okuyun; her kelime anlık işaretlenir ve 'Bitir' dediğinizde özet çıkarılır."
     ),
     CONTINUOUS_VAD(
-        labelTr = "Kesintisiz (Akıllı Duraklama)",
-        shortLabelTr = "Kesintisiz",
-        descriptionTr = "Nefes ve durak aralarını otomatik algılayarak bölümleri sırayla analiz kuyruğuna gönderir."
+        labelTr = "Canlı Takip (Tarteel Tarzı)",
+        shortLabelTr = "Canlı Takip",
+        descriptionTr = "Ayetten ayete kesintisiz takip eder; doğru kelimeler yeşile, atlanan/hatalı kelimeler kırmızıya döner."
     )
 }
 
@@ -170,7 +170,7 @@ data class TeacherChatMessage(
 )
 
 data class LiveRecitationSessionSnapshot(
-    val captureMode: RecitationCaptureMode = RecitationCaptureMode.AYAH_BY_AYAH,
+    val captureMode: RecitationCaptureMode = RecitationCaptureMode.CONTINUOUS_VAD,
     val sessionState: RecitationSessionState = RecitationSessionState.Idle,
     val surahNumber: Int = 1,
     val surahNameTr: String = "Fâtiha",
@@ -202,7 +202,7 @@ data class LiveRecitationSessionSnapshot(
     val lastErrorMessageTr: String? = null,
     val isRepeatingPassage: Boolean = false,
     val repeatingAyahNumber: Int? = null,
-    val connectionStatusTr: String = "Hazır • Firebase AI Logic",
+    val connectionStatusTr: String = "Hazır • Yerel Kelime Takibi (Çevrimdışı)",
     val isLoadingAyahs: Boolean = false,
     val dataErrorTr: String? = null
 ) {

@@ -9,6 +9,8 @@ import com.example.domain.model.Ayah
 import com.example.domain.model.DataResult
 import com.example.domain.model.PracticeType
 import com.example.domain.model.QuranDatabaseStatus
+import com.example.domain.model.QuranReciter
+import com.example.domain.model.QuranReciters
 import com.example.domain.model.QuranWord
 import com.example.domain.model.ReadingBookmark
 import com.example.domain.model.RecitationReference
@@ -344,13 +346,30 @@ class QuranViewModel(
         viewModelScope.launch { settingsRepository.setArabicFontSizeSp(next) }
     }
 
-    fun resolveAudioUrl(ayah: Ayah): String? {
-        return _readerState.value.recitationRefsByAyah[ayah.numberInSurah]?.audioUri
-            ?: ayah.audioUrl
+    fun selectReciter(reciter: QuranReciter) {
+        viewModelScope.launch {
+            settingsRepository.setSelectedReciterId(reciter.id)
+            val currentPlayback = playbackState.value
+            if (currentPlayback is AudioPlaybackState.Playing) {
+                val targetAyah = _readerState.value.ayahs.firstOrNull {
+                    it.globalNumber == currentPlayback.ayahGlobalNumber
+                }
+                if (targetAyah != null) {
+                    val url = reciter.buildAyahAudioUrl(targetAyah.surahNumber, targetAyah.numberInSurah)
+                    audioPlayer.stop()
+                    audioPlayer.playAyah(targetAyah.globalNumber, targetAyah.surahNumber, targetAyah.numberInSurah, url)
+                }
+            }
+        }
+    }
+
+    fun resolveAudioUrl(ayah: Ayah): String {
+        val activeReciter = QuranReciters.byId(preferences.value.selectedReciterId)
+        return activeReciter.buildAyahAudioUrl(ayah.surahNumber, ayah.numberInSurah)
     }
 
     fun toggleAudioForAyah(ayah: Ayah) {
-        val url = resolveAudioUrl(ayah) ?: return
+        val url = resolveAudioUrl(ayah)
         _readerState.value = _readerState.value.copy(selectedAyahNumber = ayah.numberInSurah)
         audioPlayer.playAyah(ayah.globalNumber, ayah.surahNumber, ayah.numberInSurah, url)
     }

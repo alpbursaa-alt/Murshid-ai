@@ -41,9 +41,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.domain.model.AppPreferences
+import com.example.domain.model.QuranReciters
 import com.example.domain.model.ThemeMode
 import com.example.domain.repository.SettingsRepository
 import com.example.ui.components.ManuscriptDivider
+import com.example.ui.components.ReciterPickerBottomSheet
 import com.example.ui.theme.arabicTermTextStyle
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +83,10 @@ class SettingsViewModel(
             settingsRepository.setOnboardingCompleted(true)
         }
     }
+
+    fun setSelectedReciterId(reciterId: String) {
+        viewModelScope.launch { settingsRepository.setSelectedReciterId(reciterId) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,10 +97,15 @@ fun MurshidSettingsSheet(
     onThemeModeChange: (ThemeMode) -> Unit,
     onShowTranslationChange: (Boolean) -> Unit,
     onArabicFontSizeChange: (Float) -> Unit,
-    onUserNameSave: (String) -> Unit
+    onUserNameSave: (String) -> Unit,
+    onReciterChange: (String) -> Unit = {}
 ) {
     val focusManager = LocalFocusManager.current
     var draftName by remember(preferences.userName) { mutableStateOf(preferences.userName) }
+    var showReciterPicker by remember { mutableStateOf(false) }
+    val selectedReciter = remember(preferences.selectedReciterId) {
+        QuranReciters.byId(preferences.selectedReciterId)
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -206,7 +217,7 @@ fun MurshidSettingsSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Diyanet İşleri Başkanlığı meâli isteğe bağlı gösterilir.",
+                        text = "Türkiye Diyanet Vakfı (ayet bazlı) meâli isteğe bağlı gösterilir.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -251,6 +262,46 @@ fun MurshidSettingsSheet(
                         .padding(top = 4.dp)
                 )
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            ManuscriptDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Varsayılan Kâri (Okuyucu)",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "${selectedReciter.nameTr} (${selectedReciter.styleTr})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                androidx.compose.material3.OutlinedButton(
+                    onClick = { showReciterPicker = true },
+                    modifier = Modifier.testTag("settings_pick_reciter_button")
+                ) {
+                    Text("Değiştir")
+                }
+            }
         }
+    }
+
+    if (showReciterPicker) {
+        ReciterPickerBottomSheet(
+            selectedReciterId = preferences.selectedReciterId,
+            onReciterSelected = { reciter ->
+                onReciterChange(reciter.id)
+                showReciterPicker = false
+            },
+            onDismiss = { showReciterPicker = false }
+        )
     }
 }

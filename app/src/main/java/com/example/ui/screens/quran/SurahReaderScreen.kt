@@ -72,9 +72,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.domain.engine.AudioPlaybackState
+import com.example.domain.model.QuranReciters
 import com.example.ui.components.EmptyOrErrorStateCard
 import com.example.ui.components.ManuscriptDivider
 import com.example.ui.components.QuranVerseCard
+import com.example.ui.components.ReciterPickerBottomSheet
 import com.example.ui.theme.MurshidThemeTokens
 import com.example.ui.theme.arabicTermTextStyle
 import com.example.ui.theme.quranArabicTextStyle
@@ -103,6 +105,7 @@ fun SurahReaderScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var showLogDialog by remember { mutableStateOf(false) }
     var showAyahJumpDialog by remember { mutableStateOf(false) }
+    var showReciterPicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(surahNumber) {
         viewModel.loadSurah(surahNumber)
@@ -130,11 +133,10 @@ fun SurahReaderScreen(
         }
     }
 
-    val activeReciterName = remember(state.recitationRefsByAyah, state.selectedAyahNumber) {
-        state.recitationRefsByAyah[state.selectedAyahNumber]?.reciterNameTr
-            ?: state.recitationRefsByAyah.values.firstOrNull()?.reciterNameTr
-            ?: "Mişârî Râşid el-Afâsî"
+    val activeReciter = remember(prefs.selectedReciterId) {
+        QuranReciters.byId(prefs.selectedReciterId)
     }
+    val activeReciterName = "${activeReciter.nameTr} (${activeReciter.styleTr})"
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -165,7 +167,7 @@ fun SurahReaderScreen(
                         val metaText = state.surah?.let {
                             "${it.meaningTurkish} • ${it.revelationTypeTr} • ${it.ayahCount} ayet" +
                                 if (state.isFromCache) " • Yerel" else ""
-                        } ?: "Osmânî Hat & Diyanet Meâli"
+                        } ?: "Osmânî Hat & TDV Meâli"
                         Text(
                             text = metaText,
                             style = MaterialTheme.typography.labelSmall,
@@ -269,7 +271,7 @@ fun SurahReaderScreen(
                             ) {
                                 CircularProgressIndicator()
                                 Text(
-                                    text = "Osmânî metin ve Diyanet meâli alınıyor…",
+                                    text = "Osmânî metin ve ayet bazlı meâl alınıyor…",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -358,14 +360,13 @@ fun SurahReaderScreen(
 
                             items(state.ayahs, key = { it.globalNumber }) { ayah ->
                                 val surahNameTr = state.surah?.nameTurkish ?: "$surahNumber. Sure"
-                                val hasAudio = viewModel.resolveAudioUrl(ayah) != null
                                 QuranVerseCard(
                                     ayah = ayah,
                                     arabicFontSizeSp = prefs.arabicFontSizeSp,
                                     showTranslation = prefs.showTurkishTranslation,
                                     isBookmarked = bookmarkedKeys.contains(ayah.surahNumber to ayah.numberInSurah),
                                     playbackState = playbackState,
-                                    hasAudioReference = hasAudio,
+                                    hasAudioReference = true,
                                     isHighlighted = ayah.numberInSurah == state.selectedAyahNumber,
                                     onPlayClick = { viewModel.toggleAudioForAyah(ayah) },
                                     onBookmarkClick = { viewModel.toggleBookmark(surahNameTr, ayah) },
@@ -397,11 +398,17 @@ fun SurahReaderScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showReciterPicker = true }
+                                .padding(vertical = 4.dp)
+                                .testTag("reader_pick_reciter_button")
+                        ) {
                             Text(
-                                text = "Ayet ${currentAyah.numberInSurah} • Referans Tilavet",
+                                text = "Ayet ${currentAyah.numberInSurah} • Kâri Değiştir",
                                 style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.primary
                             )
                             Text(
                                 text = activeReciterName,
@@ -646,6 +653,17 @@ fun SurahReaderScreen(
                     Text("İptal")
                 }
             }
+        )
+    }
+
+    if (showReciterPicker) {
+        ReciterPickerBottomSheet(
+            selectedReciterId = prefs.selectedReciterId,
+            onReciterSelected = { reciter ->
+                viewModel.selectReciter(reciter)
+                showReciterPicker = false
+            },
+            onDismiss = { showReciterPicker = false }
         )
     }
 }

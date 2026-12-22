@@ -338,7 +338,8 @@ fun MurshidApp(container: AppContainer) {
                 onThemeModeChange = settingsViewModel::setThemeMode,
                 onShowTranslationChange = settingsViewModel::setShowTranslation,
                 onArabicFontSizeChange = settingsViewModel::setArabicFontSize,
-                onUserNameSave = settingsViewModel::setUserName
+                onUserNameSave = settingsViewModel::setUserName,
+                onReciterChange = settingsViewModel::setSelectedReciterId
             )
         }
     }

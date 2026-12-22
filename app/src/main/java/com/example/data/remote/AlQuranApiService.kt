@@ -8,10 +8,10 @@ interface AlQuranApiService {
     suspend fun getSurahList(): SurahListResponseDto
 
     /**
-     * Fetches authentic Uthmani script Arabic text, Diyanet İşleri Turkish translation,
-     * and Mishary Alafasy ayah-by-ayah reference recitation audio in a single call.
+     * Fetches authentic Uthmani script Arabic text, Türkiye Diyanet Vakfı (per-ayah, non-merged)
+     * Turkish translation, and Mishary Alafasy ayah-by-ayah reference recitation audio in a single call.
      */
-    @GET("v1/surah/{surahNumber}/editions/quran-uthmani,tr.diyanet,ar.alafasy")
+    @GET("v1/surah/{surahNumber}/editions/quran-uthmani,tr.vakfi,ar.alafasy")
     suspend fun getSurahWithEditions(
         @Path("surahNumber") surahNumber: Int
     ): SurahEditionsResponseDto
