@@ -1,7 +1,9 @@
 package com.example
 
 import com.example.data.engine.AndroidStreamingAudioRecorder
+import com.example.data.engine.ArabicPhoneticMatcher
 import com.example.data.engine.ArabicQuranNormalizer
+import com.example.data.engine.AudioPreprocessor
 import com.example.data.engine.LocalQuranWordTracker
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PcmToWavConverter
@@ -374,7 +376,148 @@ class LiveRecitationFoundationTest {
 
         val progress = BulkDownloadState.Downloading(57, 114, 58, "Mücâdele", 10)
         assertEquals(0.5f, progress.progressFraction, 0.001f)
-        assertEquals(QuranReciters.DEFAULT_RECITER_ID, AppPreferences().selectedReciterId)
+        val defaults = AppPreferences()
+        assertEquals(QuranReciters.DEFAULT_RECITER_ID, defaults.selectedReciterId)
+        assertTrue(defaults.autoPlayNextAyah)
+        assertFalse(defaults.autoAdvanceNextSurah)
+        assertEquals(1.0f, defaults.playbackSpeed, 0.001f)
+    }
+
+    @Test
+    fun audioPreprocessor_removesDcOffsetNormalizesQuietSpeechAndKeepsSilenceLow() {
+        val sampleRate = 16_000
+        // Quiet 440Hz tone shifted by a strong +0.25 DC offset
+        val quietWithDc = FloatArray(sampleRate) { i ->
+            0.25f + (0.04 * sin(2.0 * PI * 440.0 * i / sampleRate)).toFloat()
+        }
+        val processed = AudioPreprocessor.process(quietWithDc)
+        val meanAfter = processed.average()
+        val rmsAfter = kotlin.math.sqrt(processed.map { (it * it).toDouble() }.average()).toFloat()
+        val peakAfter = processed.maxOf { kotlin.math.abs(it) }
+
+        assertTrue("DC offset should be removed (mean=$meanAfter)", kotlin.math.abs(meanAfter) < 0.015)
+        assertTrue("Quiet speech should be boosted by AGC (rms=$rmsAfter)", rmsAfter > 0.05f)
+        assertTrue("Peak must stay limited <= 0.95f (peak=$peakAfter)", peakAfter <= 0.951f)
+
+        // Very low noise floor stays suppressed by gate and never gets amplified
+        val silence = FloatArray(sampleRate) { 0.002f * if (it % 2 == 0) 1f else -1f }
+        val processedSilence = AudioPreprocessor.process(silence)
+        val silenceRms = kotlin.math.sqrt(processedSilence.map { (it * it).toDouble() }.average()).toFloat()
+        assertTrue("Silence should remain muted (rms=$silenceRms)", silenceRms < 0.005f)
+    }
+
+    @Test
+    fun arabicPhoneticMatcher_detectsMakharijSwapsAndScoresUnrelatedWordsLow() {
+        // Short emphatic swap: قُلْ vs كُلْ
+        val qafKaf = ArabicPhoneticMatcher.match("قُلْ", "كُلْ")
+        val qafKafRaw = ArabicQuranNormalizer.similarity("قُلْ", "كُلْ")
+        assertTrue(qafKaf.similarity > qafKafRaw)
+        assertNotNull(qafKaf.makhrajTipTr)
+        assertTrue(qafKaf.makhrajTipTr!!.contains("ق"))
+
+        // Long emphatic swap: ٱلصِّرَٰطَ vs السراط
+        val sadSin = ArabicPhoneticMatcher.match("ٱلصِّرَٰطَ", "السراط")
+        assertNotNull(sadSin.makhrajTipTr)
+        assertTrue(sadSin.makhrajTipTr!!.contains("ص"))
+
+        // Emphatic swap: ط vs ت
+        val taSwap = ArabicPhoneticMatcher.match("طَبَعَ", "تبع")
+        assertNotNull(taSwap.makhrajTipTr)
+        assertTrue(taSwap.makhrajTipTr!!.contains("ط"))
+
+        // Unrelated words stay low without makhraj tip
+        val unrelated = ArabicPhoneticMatcher.match("بِسْمِ", "خَشَعَ")
+        assertTrue(unrelated.similarity < 0.45f)
+        assertNull(unrelated.makhrajTipTr)
+    }
+
+    @Test
+    fun whisperBpeTokenizer_promptWithContextPrependsStartOfPrevAndCapsTokens() {
+        val tokBism = encodeGpt2Bytes("بِسْمِ".toByteArray(Charsets.UTF_8))
+        val tokAllah = encodeGpt2Bytes("ٱللَّهِ".toByteArray(Charsets.UTF_8))
+        val tokSpace = encodeGpt2Bytes(" ".toByteArray(Charsets.UTF_8))
+
+        val json = """
+            {
+              "model": {
+                "vocab": {
+                  "$tokBism": 100,
+                  "$tokSpace": 101,
+                  "$tokAllah": 102
+                }
+              },
+              "added_tokens": [
+                {"id": 50257, "content": "<|endoftext|>", "special": true},
+                {"id": 50258, "content": "<|startoftranscript|>", "special": true},
+                {"id": 50272, "content": "<|ar|>", "special": true},
+                {"id": 50359, "content": "<|transcribe|>", "special": true},
+                {"id": 50361, "content": "<|startofprev|>", "special": true},
+                {"id": 50363, "content": "<|notimestamps|>", "special": true}
+              ]
+            }
+        """.trimIndent()
+
+        val tokenizer = WhisperBpeTokenizer.fromJsonString(json)
+
+        // Blank context falls back cleanly to standard 4-token prompt
+        val fallbackPrompt = tokenizer.promptTokenIdsArabicWithContext("   ")
+        assertEquals(4, fallbackPrompt.size)
+        assertEquals(50258L, fallbackPrompt[0])
+
+        // Verified context prepends <|startofprev|> followed by context tokens and then the standard 4-token header
+        val ctxPrompt = tokenizer.promptTokenIdsArabicWithContext("بِسْمِ ٱللَّهِ", maxContextTokens = 24)
+        assertEquals(8, ctxPrompt.size)
+        assertEquals(50361L, ctxPrompt[0])
+        assertEquals(100L, ctxPrompt[1])
+        assertEquals(101L, ctxPrompt[2])
+        assertEquals(102L, ctxPrompt[3])
+        assertEquals(50258L, ctxPrompt[4])
+        assertEquals(50272L, ctxPrompt[5])
+        assertEquals(50359L, ctxPrompt[6])
+        assertEquals(50363L, ctxPrompt[7])
+
+        // Token cap is strictly enforced
+        val capped = tokenizer.promptTokenIdsArabicWithContext("بِسْمِ ٱللَّهِ", maxContextTokens = 2)
+        assertEquals(1 + 2 + 4, capped.size)
+        assertEquals(50361L, capped[0])
+    }
+
+    @Test
+    fun localQuranWordTracker_flagsShortAndLongMakharijSwapsWithTurkishTips() {
+        val tracker = LocalQuranWordTracker()
+
+        // Short word swap: قُلْ -> كُلْ
+        val shortWords = listOf(
+            AlignedQuranWord(0, 112, 1, 1, "قُلْ", status = WordAlignmentStatus.ACTIVE)
+        )
+        val shortRes = tracker.processTranscript(
+            utteranceId = 1,
+            transcriptArabic = "كل",
+            isFinal = true,
+            words = shortWords,
+            timestampSeconds = 1
+        )
+        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, shortRes.updatedWords[0].status)
+        assertEquals(FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE, shortRes.newFindings.first().category)
+        assertTrue(shortRes.newFindings.first().titleTr.contains("Mahreç"))
+        assertTrue(shortRes.newFindings.first().correctionTipTr.contains("ق"))
+
+        // Long word swap (would have passed naive directSim >= 0.78 without makhraj check): ٱلصِّرَٰطَ -> السراط
+        tracker.reset(0)
+        val longWords = listOf(
+            AlignedQuranWord(0, 1, 6, 2, "ٱلصِّرَٰطَ", status = WordAlignmentStatus.ACTIVE)
+        )
+        val longRes = tracker.processTranscript(
+            utteranceId = 2,
+            transcriptArabic = "السراط",
+            isFinal = true,
+            words = longWords,
+            timestampSeconds = 2
+        )
+        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, longRes.updatedWords[0].status)
+        assertEquals(FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE, longRes.newFindings.first().category)
+        assertTrue(longRes.newFindings.first().titleTr.contains("Mahreç"))
+        assertTrue(longRes.newFindings.first().correctionTipTr.contains("ص"))
     }
 
     private fun encodeGpt2Bytes(bytes: ByteArray): String {

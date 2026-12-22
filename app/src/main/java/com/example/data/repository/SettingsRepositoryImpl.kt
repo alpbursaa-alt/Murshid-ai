@@ -30,6 +30,9 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         val USER_NAME = stringPreferencesKey("user_name")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
         val SELECTED_RECITER_ID = stringPreferencesKey("selected_reciter_id")
+        val AUTO_PLAY_NEXT_AYAH = booleanPreferencesKey("auto_play_next_ayah")
+        val AUTO_ADVANCE_NEXT_SURAH = booleanPreferencesKey("auto_advance_next_surah")
+        val PLAYBACK_SPEED = floatPreferencesKey("playback_speed")
     }
 
     override val preferences: Flow<AppPreferences> = context.murshidDataStore.data.map { prefs ->
@@ -44,7 +47,10 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
             lastReadSurahNameTr = prefs[Keys.LAST_SURAH_NAME] ?: "Fâtiha",
             userName = prefs[Keys.USER_NAME].orEmpty(),
             hasCompletedOnboarding = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
-            selectedReciterId = QuranReciters.byId(prefs[Keys.SELECTED_RECITER_ID]).id
+            selectedReciterId = QuranReciters.byId(prefs[Keys.SELECTED_RECITER_ID]).id,
+            autoPlayNextAyah = prefs[Keys.AUTO_PLAY_NEXT_AYAH] ?: true,
+            autoAdvanceNextSurah = prefs[Keys.AUTO_ADVANCE_NEXT_SURAH] ?: false,
+            playbackSpeed = (prefs[Keys.PLAYBACK_SPEED] ?: 1.0f).coerceIn(0.75f, 1.5f)
         )
     }
 
@@ -89,5 +95,18 @@ class SettingsRepositoryImpl(private val context: Context) : SettingsRepository 
         context.murshidDataStore.edit {
             it[Keys.SELECTED_RECITER_ID] = validId
         }
+    }
+
+    override suspend fun setAutoPlayNextAyah(enabled: Boolean) {
+        context.murshidDataStore.edit { it[Keys.AUTO_PLAY_NEXT_AYAH] = enabled }
+    }
+
+    override suspend fun setAutoAdvanceNextSurah(enabled: Boolean) {
+        context.murshidDataStore.edit { it[Keys.AUTO_ADVANCE_NEXT_SURAH] = enabled }
+    }
+
+    override suspend fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 1.5f)
+        context.murshidDataStore.edit { it[Keys.PLAYBACK_SPEED] = clamped }
     }
 }

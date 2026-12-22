@@ -15,7 +15,9 @@ class WhisperBpeTokenizer(
     private val specialTokenIds: Set<Int>
 ) {
     private val unicodeToByte: Map<Char, Byte> = buildByteDecoderMap()
+    private val byteToUnicode: Map<Byte, Char> = unicodeToByte.entries.associate { (ch, b) -> b to ch }
 
+    val startOfPrevId: Int = tokenToId["<|startofprev|>"] ?: 50361
     val startOfTranscriptId: Int = tokenToId["<|startoftranscript|>"] ?: 50258
     val endOfTextId: Int = tokenToId["<|endoftext|>"] ?: 50257
     val arabicTokenId: Int = tokenToId["<|ar|>"] ?: 50272
@@ -29,6 +31,66 @@ class WhisperBpeTokenizer(
         transcribeTokenId.toLong(),
         noTimestampsTokenId.toLong()
     )
+
+    /**
+     * Builds a context-conditioned Whisper prompt using ONLY previously verified spoken words
+     * (never future unread text, preventing hallucination/masking real learner mistakes).
+     */
+    fun promptTokenIdsArabicWithContext(
+        previousContextArabic: String?,
+        maxContextTokens: Int = 24
+    ): LongArray {
+        val cleaned = previousContextArabic?.trim().orEmpty()
+        if (cleaned.isEmpty()) return promptTokenIdsArabic()
+        val ctxIds = encode(cleaned, maxTokens = maxContextTokens)
+        if (ctxIds.isEmpty()) return promptTokenIdsArabic()
+
+        val result = LongArray(1 + ctxIds.size + 4)
+        var pos = 0
+        result[pos++] = startOfPrevId.toLong()
+        for (id in ctxIds) result[pos++] = id.toLong()
+        result[pos++] = startOfTranscriptId.toLong()
+        result[pos++] = arabicTokenId.toLong()
+        result[pos++] = transcribeTokenId.toLong()
+        result[pos] = noTimestampsTokenId.toLong()
+        return result
+    }
+
+    /**
+     * Encodes short UTF-8 Arabic context text into Whisper token IDs via greedy longest-match
+     * over the loaded vocabulary (byte-level GPT-2 mapping). Safe fallback ignores unknown bytes.
+     */
+    fun encode(text: String, maxTokens: Int = 24): List<Int> {
+        if (text.isBlank() || maxTokens <= 0) return emptyList()
+        val utf8 = text.toByteArray(Charsets.UTF_8)
+        val mapped = buildString(utf8.size) {
+            for (b in utf8) {
+                byteToUnicode[b]?.let { append(it) }
+            }
+        }
+        val tokens = mutableListOf<Int>()
+        var idx = 0
+        val maxSpan = 16
+        while (idx < mapped.length && tokens.size < maxTokens) {
+            val endLimit = minOf(mapped.length, idx + maxSpan)
+            var matchedId: Int? = null
+            var matchedEnd = idx + 1
+            for (end in endLimit downTo (idx + 1)) {
+                val slice = mapped.substring(idx, end)
+                val id = tokenToId[slice]
+                if (id != null && !isSpecialOrTimestamp(id)) {
+                    matchedId = id
+                    matchedEnd = end
+                    break
+                }
+            }
+            if (matchedId != null) {
+                tokens.add(matchedId)
+            }
+            idx = matchedEnd
+        }
+        return tokens
+    }
 
     fun isSpecialOrTimestamp(tokenId: Int): Boolean {
         if (tokenId in specialTokenIds) return true

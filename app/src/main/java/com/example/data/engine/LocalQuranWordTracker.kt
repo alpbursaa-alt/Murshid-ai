@@ -133,25 +133,47 @@ class LocalQuranWordTracker(
                     )
                 } else null
 
-                if (harakatDiff != null) {
-                    mutableWords[cursorGlobalIndex] = currentWord.copy(
-                        status = WordAlignmentStatus.NEEDS_ATTENTION,
-                        heardWordArabic = spokenRaw
-                    )
-                    findings.add(
-                        buildHarakatFinding(
-                            word = currentWord,
-                            spokenArabic = spokenRaw,
-                            harakatDetailTr = harakatDiff,
-                            timestampSeconds = timestampSeconds
+                val makhrajDiff = if (isFinal && directSim < 1.0f) {
+                    ArabicPhoneticMatcher.match(currentWord.textArabicUthmani, spokenRaw)
+                        .takeIf { it.makhrajTipTr != null }
+                } else null
+
+                when {
+                    makhrajDiff != null -> {
+                        mutableWords[cursorGlobalIndex] = currentWord.copy(
+                            status = WordAlignmentStatus.NEEDS_ATTENTION,
+                            heardWordArabic = spokenRaw
                         )
-                    )
-                } else {
-                    mutableWords[cursorGlobalIndex] = currentWord.copy(
-                        status = WordAlignmentStatus.RECOGNIZED,
-                        heardWordArabic = spokenRaw
-                    )
-                    newlyRecognized++
+                        findings.add(
+                            buildMakhrajFinding(
+                                word = currentWord,
+                                spokenArabic = spokenRaw,
+                                match = makhrajDiff,
+                                timestampSeconds = timestampSeconds
+                            )
+                        )
+                    }
+                    harakatDiff != null -> {
+                        mutableWords[cursorGlobalIndex] = currentWord.copy(
+                            status = WordAlignmentStatus.NEEDS_ATTENTION,
+                            heardWordArabic = spokenRaw
+                        )
+                        findings.add(
+                            buildHarakatFinding(
+                                word = currentWord,
+                                spokenArabic = spokenRaw,
+                                harakatDetailTr = harakatDiff,
+                                timestampSeconds = timestampSeconds
+                            )
+                        )
+                    }
+                    else -> {
+                        mutableWords[cursorGlobalIndex] = currentWord.copy(
+                            status = WordAlignmentStatus.RECOGNIZED,
+                            heardWordArabic = spokenRaw
+                        )
+                        newlyRecognized++
+                    }
                 }
                 cursorGlobalIndex++
                 markActiveCursor(mutableWords)
@@ -198,9 +220,11 @@ class LocalQuranWordTracker(
                 continue
             }
 
-            // 4) No exact match or lookahead jump => wrong/mispronounced word!
+            // 4) No exact match or lookahead jump => check makharij phonetic proximity before marking wrong!
             // During partial hypotheses only flag definitively on final or clearly different token
-            val isClose = directSim >= closePronunciationThreshold
+            val phoneticMatch = ArabicPhoneticMatcher.match(currentWord.textArabicUthmani, spokenRaw)
+            val isMakhrajSwap = phoneticMatch.similarity >= 0.72f && phoneticMatch.makhrajTipTr != null
+            val isClose = isMakhrajSwap || directSim >= closePronunciationThreshold
             val status = if (isClose) WordAlignmentStatus.NEEDS_ATTENTION else WordAlignmentStatus.WRONG_WORD
             if (isFinal || !isClose) {
                 mutableWords[cursorGlobalIndex] = currentWord.copy(
@@ -208,12 +232,21 @@ class LocalQuranWordTracker(
                     heardWordArabic = spokenRaw
                 )
                 findings.add(
-                    buildMismatchFinding(
-                        word = currentWord,
-                        spokenArabic = spokenRaw,
-                        isClosePronunciation = isClose,
-                        timestampSeconds = timestampSeconds
-                    )
+                    if (isMakhrajSwap) {
+                        buildMakhrajFinding(
+                            word = currentWord,
+                            spokenArabic = spokenRaw,
+                            match = phoneticMatch,
+                            timestampSeconds = timestampSeconds
+                        )
+                    } else {
+                        buildMismatchFinding(
+                            word = currentWord,
+                            spokenArabic = spokenRaw,
+                            isClosePronunciation = isClose,
+                            timestampSeconds = timestampSeconds
+                        )
+                    }
                 )
                 if (!isFinal && isClose) {
                     // keep cursor so next partial update can confirm it
@@ -348,6 +381,42 @@ class LocalQuranWordTracker(
                 tajweedHint?.let { append(" (${it.second})") }
             },
             ruleNameTr = tajweedHint?.first ?: "Hareke Uyumu",
+            sourceLabelTr = sourceLabelTr,
+            isMockData = false
+        )
+    }
+
+    private fun buildMakhrajFinding(
+        word: AlignedQuranWord,
+        spokenArabic: String,
+        match: PhoneticMatchResult,
+        timestampSeconds: Int
+    ): RecitationFinding {
+        val tajweedHint = ArabicQuranNormalizer.detectTajweedReminderTr(word.textArabicUthmani)
+        val pairLabel = if (match.expectedChar != null && match.heardChar != null) {
+            "'${match.expectedChar}' ↔ '${match.heardChar}'"
+        } else {
+            "Yakın Harf Çıkışı"
+        }
+        val makhrajTip = match.makhrajTipTr ?: "Benzer harf çıkışlarını (mahreçleri) ayırt ederek tekrar okuyun."
+        return RecitationFinding(
+            id = "nn_mkh_${word.ayahNumber}_${word.wordIndexInAyah}_${UUID.randomUUID().toString().take(5)}",
+            timestampSeconds = timestampSeconds,
+            surahNumber = word.surahNumber,
+            ayahNumber = word.ayahNumber,
+            wordIndex = word.wordIndexInAyah,
+            wordArabic = word.textArabicUthmani,
+            expectedWordArabic = word.textArabicUthmani,
+            heardWordArabic = spokenArabic,
+            category = FindingCategory.POSSIBLE_PRONUNCIATION_MISTAKE,
+            confidenceLabelTr = "Sinir Ağı • Mahreç Analizi ($pairLabel)",
+            titleTr = "Mahreç / Yakın Telaffuz Uyarısı",
+            explanationTr = "Duyulan '$spokenArabic' ile beklenen '${word.textArabicUthmani}' arasında yakın harf ($pairLabel) farkı algılandı.",
+            correctionTipTr = buildString {
+                append(makhrajTip)
+                tajweedHint?.let { append(" (${it.second})") }
+            },
+            ruleNameTr = "Mahreç • $pairLabel",
             sourceLabelTr = sourceLabelTr,
             isMockData = false
         )

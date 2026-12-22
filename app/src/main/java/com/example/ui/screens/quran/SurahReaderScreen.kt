@@ -2,6 +2,7 @@ package com.example.ui.screens.quran
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,8 +23,11 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
+import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
@@ -31,6 +35,7 @@ import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.DoneAll
 import androidx.compose.material.icons.outlined.FormatListNumbered
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.TextDecrease
 import androidx.compose.material.icons.outlined.TextIncrease
@@ -40,18 +45,23 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -106,16 +116,43 @@ fun SurahReaderScreen(
     var showLogDialog by remember { mutableStateOf(false) }
     var showAyahJumpDialog by remember { mutableStateOf(false) }
     var showReciterPicker by remember { mutableStateOf(false) }
+    var appliedInitialAyah by remember(surahNumber) { mutableStateOf(false) }
+    val activeSurahNumber = state.surah?.number ?: surahNumber
 
     LaunchedEffect(surahNumber) {
-        viewModel.loadSurah(surahNumber)
+        if (viewModel.readerState.value.surah?.number != surahNumber) {
+            viewModel.loadSurah(surahNumber)
+        }
     }
 
-    LaunchedEffect(state.ayahs.size, initialAyahNumber) {
-        if (state.ayahs.isNotEmpty() && initialAyahNumber > 1) {
+    LaunchedEffect(state.surah?.number, state.ayahs.size, initialAyahNumber) {
+        if (!appliedInitialAyah && state.surah?.number == surahNumber && state.ayahs.isNotEmpty() && initialAyahNumber > 1) {
+            appliedInitialAyah = true
             val targetIdx = (initialAyahNumber - 1).coerceIn(0, state.ayahs.lastIndex)
             viewModel.selectAyah(initialAyahNumber)
             listState.scrollToItem(targetIdx + 1)
+        }
+    }
+
+    LaunchedEffect(playbackState, state.ayahs) {
+        val playing = playbackState as? AudioPlaybackState.Playing ?: return@LaunchedEffect
+        val idx = state.ayahs.indexOfFirst { it.globalNumber == playing.ayahGlobalNumber }
+        if (idx >= 0) {
+            listState.animateScrollToItem(if (idx == 0) 0 else idx + 1)
+        }
+    }
+
+    LaunchedEffect(state.nextSurahPromptNumber) {
+        val nextNo = state.nextSurahPromptNumber ?: return@LaunchedEffect
+        val result = snackbarHostState.showSnackbar(
+            message = "Sure tamamlandı. $nextNo. sureye geçmek ister misiniz?",
+            actionLabel = "Sonraki Sure",
+            withDismissAction = true,
+            duration = SnackbarDuration.Long
+        )
+        viewModel.clearNextSurahPrompt()
+        if (result == SnackbarResult.ActionPerformed) {
+            viewModel.openNextSurahAndPlay(nextNo)
         }
     }
 
@@ -161,7 +198,7 @@ fun SurahReaderScreen(
                 title = {
                     Column {
                         Text(
-                            text = state.surah?.let { "${it.nameTurkish} Suresi" } ?: "$surahNumber. Sure",
+                            text = state.surah?.let { "${it.nameTurkish} Suresi" } ?: "$activeSurahNumber. Sure",
                             style = MaterialTheme.typography.titleLarge
                         )
                         val metaText = state.surah?.let {
@@ -290,7 +327,7 @@ fun SurahReaderScreen(
                                 titleTr = "Sure Yüklenemedi",
                                 messageTr = state.errorTr.orEmpty(),
                                 actionLabelTr = "Yeniden Dene",
-                                onActionClick = { viewModel.loadSurah(surahNumber, forceRefresh = true) }
+                                onActionClick = { viewModel.loadSurah(activeSurahNumber, forceRefresh = true) }
                             )
                         }
                     }
@@ -320,7 +357,7 @@ fun SurahReaderScreen(
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        if (surahNumber != 1 && surahNumber != 9) {
+                                        if (activeSurahNumber != 1 && activeSurahNumber != 9) {
                                             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                                                 Text(
                                                     text = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
@@ -359,7 +396,7 @@ fun SurahReaderScreen(
                             }
 
                             items(state.ayahs, key = { it.globalNumber }) { ayah ->
-                                val surahNameTr = state.surah?.nameTurkish ?: "$surahNumber. Sure"
+                                val surahNameTr = state.surah?.nameTurkish ?: "$activeSurahNumber. Sure"
                                 QuranVerseCard(
                                     ayah = ayah,
                                     arabicFontSizeSp = prefs.arabicFontSizeSp,
@@ -380,74 +417,135 @@ fun SurahReaderScreen(
                 }
             }
 
-            // Verse-by-Verse Playback Control Bar
+            // Verse-by-Verse Playback Control Bar (overflow-safe 2-row layout)
             if (state.ayahs.isNotEmpty()) {
                 val currentAyah = state.ayahs.firstOrNull { it.numberInSurah == state.selectedAyahNumber }
                     ?: state.ayahs.first()
                 val isPlayingCurrent = playbackState is AudioPlaybackState.Playing &&
                     (playbackState as AudioPlaybackState.Playing).ayahGlobalNumber == currentAyah.globalNumber
+                val speedLabel = formatPlaybackSpeed(prefs.playbackSpeed)
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { showReciterPicker = true }
-                                .padding(vertical = 4.dp)
-                                .testTag("reader_pick_reciter_button")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = "Ayet ${currentAyah.numberInSurah} • Kâri Değiştir",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            Text(
-                                text = activeReciterName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { viewModel.playAdjacentAyah(-1) },
-                                modifier = Modifier.testTag("reader_prev_ayah_audio")
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .clickable { showReciterPicker = true }
+                                    .padding(vertical = 4.dp)
+                                    .testTag("reader_pick_reciter_button")
                             ) {
-                                Icon(Icons.Filled.SkipPrevious, contentDescription = "Önceki ayeti oynat")
-                            }
-                            IconButton(
-                                onClick = { viewModel.toggleAudioForAyah(currentAyah) },
-                                modifier = Modifier.testTag("reader_play_pause_bar")
-                            ) {
-                                Icon(
-                                    imageVector = if (isPlayingCurrent) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                    contentDescription = if (isPlayingCurrent) "Duraklat" else "Oynat",
-                                    tint = MaterialTheme.colorScheme.primary
+                                Text(
+                                    text = "Ayet ${currentAyah.numberInSurah} • Kâri Değiştir",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = activeReciterName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
-                            IconButton(
-                                onClick = { viewModel.playAdjacentAyah(1) },
-                                modifier = Modifier.testTag("reader_next_ayah_audio")
-                            ) {
-                                Icon(Icons.Filled.SkipNext, contentDescription = "Sonraki ayeti oynat")
-                            }
-                            if (playbackState !is AudioPlaybackState.Idle) {
-                                IconButton(onClick = viewModel::stopAudio) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = { viewModel.playAdjacentAyah(-1) },
+                                    modifier = Modifier.testTag("reader_prev_ayah_audio")
+                                ) {
+                                    Icon(Icons.Filled.SkipPrevious, contentDescription = "Önceki ayeti oynat")
+                                }
+                                IconButton(
+                                    onClick = { viewModel.toggleAudioForAyah(currentAyah) },
+                                    modifier = Modifier.testTag("reader_play_pause_bar")
+                                ) {
                                     Icon(
-                                        Icons.Outlined.Stop,
-                                        contentDescription = stringResource(R.string.cd_stop_audio)
+                                        imageVector = if (isPlayingCurrent) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                        contentDescription = if (isPlayingCurrent) "Duraklat" else "Oynat",
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
+                                IconButton(
+                                    onClick = { viewModel.playAdjacentAyah(1) },
+                                    modifier = Modifier.testTag("reader_next_ayah_audio")
+                                ) {
+                                    Icon(Icons.Filled.SkipNext, contentDescription = "Sonraki ayeti oynat")
+                                }
+                                if (playbackState !is AudioPlaybackState.Idle) {
+                                    IconButton(onClick = viewModel::stopAudio) {
+                                        Icon(
+                                            Icons.Outlined.Stop,
+                                            contentDescription = stringResource(R.string.cd_stop_audio)
+                                        )
+                                    }
+                                }
                             }
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilterChip(
+                                selected = prefs.autoPlayNextAyah,
+                                onClick = { viewModel.setAutoPlayNextAyah(!prefs.autoPlayNextAyah) },
+                                label = { Text("Oto-Ayet") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.PlaylistPlay,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reader_autoplay_ayah_chip")
+                            )
+                            FilterChip(
+                                selected = prefs.autoAdvanceNextSurah,
+                                onClick = { viewModel.setAutoAdvanceNextSurah(!prefs.autoAdvanceNextSurah) },
+                                label = { Text("Oto-Sure") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.QueueMusic,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reader_autoplay_surah_chip")
+                            )
+                            FilterChip(
+                                selected = kotlin.math.abs(prefs.playbackSpeed - 1.0f) > 0.05f,
+                                onClick = viewModel::cyclePlaybackSpeed,
+                                label = { Text("Hız: $speedLabel") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Speed,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(FilterChipDefaults.IconSize)
+                                    )
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("reader_playback_speed_chip")
+                            )
                         }
                     }
                 }
@@ -666,4 +764,11 @@ fun SurahReaderScreen(
             onDismiss = { showReciterPicker = false }
         )
     }
+}
+
+private fun formatPlaybackSpeed(speed: Float): String = when {
+    speed < 0.88f -> "0.75x"
+    speed < 1.13f -> "1.0x"
+    speed < 1.38f -> "1.25x"
+    else -> "1.5x"
 }

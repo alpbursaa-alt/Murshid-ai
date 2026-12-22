@@ -64,6 +64,7 @@ data class SurahReaderUiState(
     val isFromCache: Boolean = false,
     val errorTr: String? = null,
     val sessionLoggedMessage: String? = null,
+    val nextSurahPromptNumber: Int? = null,
     val inspection: AyahInspectionState? = null
 )
 
@@ -152,6 +153,43 @@ class QuranViewModel(
 
     init {
         refreshSurahs(force = false)
+        viewModelScope.launch {
+            settingsRepository.preferences.collect { prefs ->
+                audioPlayer.setPlaybackSpeed(prefs.playbackSpeed)
+            }
+        }
+        audioPlayer.setOnAyahCompletedListener { finishedSurah, finishedAyah ->
+            handleAyahPlaybackCompleted(finishedSurah, finishedAyah)
+        }
+    }
+
+    override fun onCleared() {
+        audioPlayer.setOnAyahCompletedListener(null)
+        super.onCleared()
+    }
+
+    private fun handleAyahPlaybackCompleted(finishedSurah: Int, finishedAyah: Int) {
+        val state = _readerState.value
+        val prefs = preferences.value
+        if (state.surah?.number != finishedSurah && state.ayahs.firstOrNull()?.surahNumber != finishedSurah) {
+            return
+        }
+        if (!prefs.autoPlayNextAyah) return
+
+        val finishedIdx = state.ayahs.indexOfFirst { it.numberInSurah == finishedAyah }
+        if (finishedIdx >= 0 && finishedIdx < state.ayahs.lastIndex) {
+            val nextAyah = state.ayahs[finishedIdx + 1]
+            selectAyah(nextAyah.numberInSurah)
+            val url = resolveAudioUrl(nextAyah)
+            audioPlayer.playAyah(nextAyah.globalNumber, nextAyah.surahNumber, nextAyah.numberInSurah, url)
+        } else if (finishedIdx == state.ayahs.lastIndex && finishedSurah < 114) {
+            val nextSurah = finishedSurah + 1
+            if (prefs.autoAdvanceNextSurah) {
+                loadSurah(surahNumber = nextSurah, forceRefresh = false, autoPlayFirstAyah = true)
+            } else {
+                _readerState.value = _readerState.value.copy(nextSurahPromptNumber = nextSurah)
+            }
+        }
     }
 
     fun refreshSurahs(force: Boolean = true) {
@@ -257,7 +295,11 @@ class QuranViewModel(
         _filter.value = filter
     }
 
-    fun loadSurah(surahNumber: Int, forceRefresh: Boolean = false) {
+    fun loadSurah(
+        surahNumber: Int,
+        forceRefresh: Boolean = false,
+        autoPlayFirstAyah: Boolean = false
+    ) {
         recitationObserverJob?.cancel()
         recitationObserverJob = viewModelScope.launch {
             quranRepository.observeRecitationReferencesForSurah(surahNumber).collect { refs ->
@@ -272,25 +314,37 @@ class QuranViewModel(
             _readerState.value = _readerState.value.copy(
                 surah = surahMeta,
                 isLoading = true,
-                errorTr = null
+                errorTr = null,
+                nextSurahPromptNumber = null
             )
 
             when (val result = quranRepository.loadSurahAyahs(surahNumber, forceRefresh = forceRefresh)) {
                 is DataResult.Success -> {
                     val resolvedSurah = surahMeta ?: _allSurahsCache.value.firstOrNull { it.number == surahNumber }
+                    val firstAyah = result.data.firstOrNull()
                     _readerState.value = _readerState.value.copy(
                         surah = resolvedSurah,
                         ayahs = result.data,
-                        selectedAyahNumber = result.data.firstOrNull()?.numberInSurah ?: 1,
+                        selectedAyahNumber = firstAyah?.numberInSurah ?: 1,
                         isLoading = false,
                         isFromCache = result.isFromCache,
-                        errorTr = null
+                        errorTr = null,
+                        nextSurahPromptNumber = null
                     )
                     if (resolvedSurah != null) {
                         settingsRepository.updateLastRead(
                             surahNumber = resolvedSurah.number,
                             ayahNumber = 1,
                             surahNameTurkish = resolvedSurah.nameTurkish
+                        )
+                    }
+                    if (autoPlayFirstAyah && firstAyah != null) {
+                        val url = resolveAudioUrl(firstAyah)
+                        audioPlayer.playAyah(
+                            firstAyah.globalNumber,
+                            firstAyah.surahNumber,
+                            firstAyah.numberInSurah,
+                            url
                         )
                     }
                 }
@@ -344,6 +398,40 @@ class QuranViewModel(
     fun adjustArabicFontSize(deltaSp: Float) {
         val next = (preferences.value.arabicFontSizeSp + deltaSp).coerceIn(20f, 44f)
         viewModelScope.launch { settingsRepository.setArabicFontSizeSp(next) }
+    }
+
+    fun setAutoPlayNextAyah(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoPlayNextAyah(enabled) }
+    }
+
+    fun setAutoAdvanceNextSurah(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAutoAdvanceNextSurah(enabled) }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.75f, 1.5f)
+        audioPlayer.setPlaybackSpeed(clamped)
+        viewModelScope.launch { settingsRepository.setPlaybackSpeed(clamped) }
+    }
+
+    fun cyclePlaybackSpeed() {
+        val current = preferences.value.playbackSpeed
+        val next = when {
+            current < 0.9f -> 1.0f
+            current < 1.15f -> 1.25f
+            current < 1.4f -> 1.5f
+            else -> 0.75f
+        }
+        setPlaybackSpeed(next)
+    }
+
+    fun openNextSurahAndPlay(nextSurahNumber: Int) {
+        val safeNext = nextSurahNumber.coerceIn(1, 114)
+        loadSurah(surahNumber = safeNext, forceRefresh = false, autoPlayFirstAyah = true)
+    }
+
+    fun clearNextSurahPrompt() {
+        _readerState.value = _readerState.value.copy(nextSurahPromptNumber = null)
     }
 
     fun selectReciter(reciter: QuranReciter) {

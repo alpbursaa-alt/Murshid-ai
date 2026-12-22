@@ -132,10 +132,13 @@ class WhisperOnnxEngine(
 
     /**
      * Transcribes 16 kHz mono 16-bit little-endian PCM bytes into vocalized Quranic Arabic text.
+     * Applies DSP preprocessing (high-pass filter, soft noise gate, RMS AGC) and optional
+     * verified-prior-words context conditioning via <|startofprev|>.
      */
     suspend fun transcribePcm16(
         pcmBytes: ByteArray,
-        maxNewTokens: Int = 96
+        maxNewTokens: Int = 96,
+        previousContextArabic: String? = null
     ): Result<WhisperTranscriptionResult> = withContext(Dispatchers.Default) {
         if (pcmBytes.size < 6400) { // < 0.2s
             return@withContext Result.success(WhisperTranscriptionResult("", 0L, 0))
@@ -148,12 +151,13 @@ class WhisperOnnxEngine(
         }
 
         val startMs = System.currentTimeMillis()
-        val samples = WhisperMelSpectrogramExtractor.pcm16LeToFloatArray(pcmBytes)
-        val audioDurationSec = (samples.size.toFloat() / WhisperMelSpectrogramExtractor.SAMPLE_RATE.toFloat())
+        val rawSamples = WhisperMelSpectrogramExtractor.pcm16LeToFloatArray(pcmBytes)
+        val cleanedSamples = AudioPreprocessor.process(rawSamples)
+        val audioDurationSec = (cleanedSamples.size.toFloat() / WhisperMelSpectrogramExtractor.SAMPLE_RATE.toFloat())
         val dynamicCap = (audioDurationSec * 22f).toInt().coerceIn(16, maxNewTokens)
 
         currentCoroutineContext().ensureActive()
-        val melFeatures = WhisperMelSpectrogramExtractor.extractLogMelFeatures(samples)
+        val melFeatures = WhisperMelSpectrogramExtractor.extractLogMelFeatures(cleanedSamples)
 
         currentCoroutineContext().ensureActive()
         mutex.withLock {
@@ -179,7 +183,8 @@ class WhisperOnnxEngine(
                         decoder = dec,
                         encoderHiddenStates = encoderHiddenStates,
                         tokenizer = tok,
-                        maxNewTokens = dynamicCap
+                        maxNewTokens = dynamicCap,
+                        previousContextArabic = previousContextArabic
                     )
 
                     val arabicText = tok.decode(generatedIds)
@@ -202,9 +207,10 @@ class WhisperOnnxEngine(
         decoder: OrtSession,
         encoderHiddenStates: OnnxTensor,
         tokenizer: WhisperBpeTokenizer,
-        maxNewTokens: Int
+        maxNewTokens: Int,
+        previousContextArabic: String?
     ): List<Int> {
-        val prompt = tokenizer.promptTokenIdsArabic()
+        val prompt = tokenizer.promptTokenIdsArabicWithContext(previousContextArabic)
         val generated = mutableListOf<Int>()
 
         val decoderPastNames = decoderInputNames.filter { it.startsWith("past_key_values.") && it.contains(".decoder.") }.sorted()

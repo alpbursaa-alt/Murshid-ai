@@ -233,9 +233,11 @@ class LiveRecitationRepositoryImpl(
             }
         }
 
+        val priorContext = buildVerifiedPriorContext(snap)
         val result = whisperOnnxEngine.transcribePcm16(
             pcmBytes = segment.pcm16kMonoBytes,
-            maxNewTokens = if (isFinal) 112 else 64
+            maxNewTokens = if (isFinal) 112 else 64,
+            previousContextArabic = priorContext
         )
 
         result.onSuccess { transcription ->
@@ -323,6 +325,23 @@ class LiveRecitationRepositoryImpl(
                 }
             }
         }
+    }
+
+    /**
+     * Returns up to the last 4 already-RECOGNIZED Arabic words strictly before the active cursor.
+     * Never exposes unread future words to Whisper, avoiding hallucination over real learner errors.
+     */
+    private fun buildVerifiedPriorContext(snapshot: LiveRecitationSessionSnapshot): String? {
+        val cursor = snapshot.currentWordGlobalIndex
+        if (cursor <= 0 || snapshot.alignedWords.isEmpty()) return null
+        val verified = snapshot.alignedWords
+            .asSequence()
+            .filter { it.globalIndex < cursor && it.status == WordAlignmentStatus.RECOGNIZED }
+            .toList()
+            .takeLast(4)
+            .map { it.textArabicUthmani.trim() }
+            .filter { it.isNotEmpty() }
+        return if (verified.isEmpty()) null else verified.joinToString(" ")
     }
 
     private fun finalizeRangeRecitation(scorePercent: Int?) {

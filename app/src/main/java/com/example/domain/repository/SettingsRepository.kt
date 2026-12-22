@@ -13,4 +13,7 @@ interface SettingsRepository {
     suspend fun setUserName(name: String)
     suspend fun setOnboardingCompleted(completed: Boolean)
     suspend fun setSelectedReciterId(reciterId: String)
+    suspend fun setAutoPlayNextAyah(enabled: Boolean)
+    suspend fun setAutoAdvanceNextSurah(enabled: Boolean)
+    suspend fun setPlaybackSpeed(speed: Float)
 }

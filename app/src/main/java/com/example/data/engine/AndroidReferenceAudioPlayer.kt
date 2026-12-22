@@ -2,6 +2,7 @@ package com.example.data.engine
 
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.os.Build
 import com.example.domain.engine.AudioPlaybackState
 import com.example.domain.engine.ReferenceAudioPlayer
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,6 +18,19 @@ class AndroidReferenceAudioPlayer : ReferenceAudioPlayer {
     private var currentGlobalNumber: Int = -1
     private var currentSurahNumber: Int = -1
     private var currentAyahNumber: Int = -1
+    private var currentSpeed: Float = 1.0f
+    private var onAyahCompleted: ((surahNumber: Int, ayahNumber: Int) -> Unit)? = null
+
+    override fun setPlaybackSpeed(speed: Float) {
+        currentSpeed = speed.coerceIn(0.75f, 1.5f)
+        mediaPlayer?.let { mp ->
+            applySpeedSafely(mp, currentSpeed)
+        }
+    }
+
+    override fun setOnAyahCompletedListener(listener: ((surahNumber: Int, ayahNumber: Int) -> Unit)?) {
+        onAyahCompleted = listener
+    }
 
     override fun playAyah(ayahGlobalNumber: Int, surahNumber: Int, ayahNumber: Int, url: String) {
         if (url.isBlank()) {
@@ -50,6 +64,7 @@ class AndroidReferenceAudioPlayer : ReferenceAudioPlayer {
                 )
                 setDataSource(url)
                 setOnPreparedListener { mp ->
+                    applySpeedSafely(mp, currentSpeed)
                     mp.start()
                     _playbackState.value = AudioPlaybackState.Playing(
                         ayahGlobalNumber = ayahGlobalNumber,
@@ -58,7 +73,10 @@ class AndroidReferenceAudioPlayer : ReferenceAudioPlayer {
                     )
                 }
                 setOnCompletionListener {
+                    val finishedSurah = currentSurahNumber
+                    val finishedAyah = currentAyahNumber
                     _playbackState.value = AudioPlaybackState.Idle
+                    onAyahCompleted?.invoke(finishedSurah, finishedAyah)
                 }
                 setOnErrorListener { _, _, _ ->
                     _playbackState.value = AudioPlaybackState.Error("Ses akışı oynatılamadı. İnternet bağlantınızı kontrol edin.")
@@ -87,6 +105,7 @@ class AndroidReferenceAudioPlayer : ReferenceAudioPlayer {
 
     override fun resume() {
         mediaPlayer?.let { mp ->
+            applySpeedSafely(mp, currentSpeed)
             mp.start()
             _playbackState.value = AudioPlaybackState.Playing(
                 ayahGlobalNumber = currentGlobalNumber,
@@ -102,8 +121,20 @@ class AndroidReferenceAudioPlayer : ReferenceAudioPlayer {
     }
 
     override fun release() {
+        onAyahCompleted = null
         releaseInternal()
         _playbackState.value = AudioPlaybackState.Idle
+    }
+
+    private fun applySpeedSafely(mp: MediaPlayer, speed: Float) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            runCatching {
+                val params = mp.playbackParams
+                params.speed = speed.coerceIn(0.75f, 1.5f)
+                params.pitch = 1.0f
+                mp.playbackParams = params
+            }
+        }
     }
 
     private fun releaseInternal() {

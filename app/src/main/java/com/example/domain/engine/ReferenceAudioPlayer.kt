@@ -17,4 +17,6 @@ interface ReferenceAudioPlayer {
     fun resume()
     fun stop()
     fun release()
+    fun setPlaybackSpeed(speed: Float) = Unit
+    fun setOnAyahCompletedListener(listener: ((surahNumber: Int, ayahNumber: Int) -> Unit)?) = Unit
 }
