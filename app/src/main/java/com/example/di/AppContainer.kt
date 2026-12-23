@@ -5,8 +5,6 @@ import androidx.room.Room
 import com.example.data.engine.AndroidMicrophoneMonitor
 import com.example.data.engine.AndroidReferenceAudioPlayer
 import com.example.data.engine.AndroidStreamingAudioRecorder
-import com.example.data.engine.FastConformerModelManager
-import com.example.data.engine.FastConformerOnnxEngine
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PlannedQuranAiTeacher
 import com.example.data.engine.RoomReferenceRecitationProvider
@@ -134,14 +132,6 @@ class AppContainer(context: Context) {
         WhisperOnnxEngine(whisperModelManager)
     }
 
-    val fastConformerModelManager: FastConformerModelManager by lazy {
-        FastConformerModelManager(appContext)
-    }
-
-    val fastConformerOnnxEngine: FastConformerOnnxEngine by lazy {
-        FastConformerOnnxEngine(fastConformerModelManager)
-    }
-
     val streamingAudioRecorder: AndroidStreamingAudioRecorder by lazy {
         AndroidStreamingAudioRecorder(appContext)
     }
@@ -154,9 +144,7 @@ class AppContainer(context: Context) {
             whisperModelManager = whisperModelManager,
             whisperOnnxEngine = whisperOnnxEngine,
             referenceRecitationProvider = referenceRecitationProvider,
-            guidanceEngine = LocalTeacherGuidanceEngine(),
-            fastConformerModelManager = fastConformerModelManager,
-            fastConformerOnnxEngine = fastConformerOnnxEngine
+            guidanceEngine = LocalTeacherGuidanceEngine()
         )
     }
 }

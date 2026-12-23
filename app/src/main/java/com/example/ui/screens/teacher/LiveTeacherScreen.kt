@@ -80,7 +80,6 @@ fun LiveTeacherScreen(
     val context = LocalContext.current
     val session by viewModel.session.collectAsStateWithLifecycle()
     val whisperModelState by viewModel.whisperModelState.collectAsStateWithLifecycle()
-    val fastConformerModelState by viewModel.fastConformerModelState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val notice by viewModel.noticeMessageTr.collectAsStateWithLifecycle()
     val extended = MurshidThemeTokens.extended
@@ -126,11 +125,7 @@ fun LiveTeacherScreen(
     val isPaused = session.sessionState == RecitationSessionState.Paused
     val isAnalyzing = session.sessionState == RecitationSessionState.AnalyzingSegment
     val isWhisperReady = whisperModelState is com.example.data.engine.WhisperModelState.Ready
-    val isFastReady = fastConformerModelState is com.example.data.engine.FastConformerModelState.Ready
-    val isAnyModelReady = isWhisperReady || isFastReady
-    val isDualRefereeReady = isWhisperReady && isFastReady
-    val isAnyDownloading = whisperModelState is com.example.data.engine.WhisperModelState.Downloading ||
-        fastConformerModelState is com.example.data.engine.FastConformerModelState.Downloading
+    val isWhisperDownloading = whisperModelState is com.example.data.engine.WhisperModelState.Downloading
     val canChangeSelection = !isConnecting && !isRecording && !isPaused && !isAnalyzing
 
     Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -194,18 +189,13 @@ fun LiveTeacherScreen(
                 )
             }
 
-            // Offline Dual-Model Referee Setup / Status Card (Tilawi FastConformer + Whisper Base Kur'an)
+            // Offline Neural Network Setup / Status Card (Whisper Base Kur'an)
             item {
-                DualRefereeSetupCard(
-                    fastState = fastConformerModelState,
-                    whisperState = whisperModelState,
-                    onDownloadBoth = viewModel::downloadBothModels,
-                    onDownloadFast = viewModel::downloadFastConformerModel,
-                    onCancelFast = viewModel::cancelFastConformerModelDownload,
-                    onDeleteFast = viewModel::deleteFastConformerModel,
-                    onDownloadWhisper = viewModel::downloadWhisperModel,
-                    onCancelWhisper = viewModel::cancelWhisperModelDownload,
-                    onDeleteWhisper = viewModel::deleteWhisperModel
+                WhisperModelSetupCard(
+                    modelState = whisperModelState,
+                    onDownloadClick = viewModel::downloadWhisperModel,
+                    onCancelClick = viewModel::cancelWhisperModelDownload,
+                    onDeleteClick = viewModel::deleteWhisperModel
                 )
             }
 
@@ -331,7 +321,6 @@ fun LiveTeacherScreen(
                             lastResultWasClear = session.lastResultWasClear,
                             lastResultSummaryTr = session.lastResultSummaryTr,
                             modelNameUsed = session.analyzedByModelName,
-                            refereeSummaryTr = session.refereeSummaryTr,
                             isPlayingReference = isPlayingThis,
                             isRepeatingThisAyah = session.isRepeatingPassage &&
                                 session.repeatingAyahNumber == activeAyah.numberInSurah,
@@ -500,17 +489,16 @@ fun LiveTeacherScreen(
                                 Button(
                                     onClick = {
                                         highlightedWordIndex = null
-                                        if (!isAnyModelReady) {
-                                            viewModel.downloadBothModels()
+                                        if (!isWhisperReady) {
+                                            viewModel.downloadWhisperModel()
                                         } else if (hasMicPermission) {
                                             viewModel.startSession()
                                         } else {
                                             permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                                         }
                                     },
-                                    enabled = !isAnyDownloading &&
-                                        whisperModelState !is com.example.data.engine.WhisperModelState.Checking &&
-                                        fastConformerModelState !is com.example.data.engine.FastConformerModelState.Checking,
+                                    enabled = !isWhisperDownloading &&
+                                        whisperModelState !is com.example.data.engine.WhisperModelState.Checking,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(52.dp)
@@ -521,12 +509,10 @@ fun LiveTeacherScreen(
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Text(
                                         when {
-                                            isAnyDownloading -> "Model İndiriliyor…"
-                                            !isAnyModelReady -> "Önce Hakem Modellerini İndir (~194 MB)"
+                                            isWhisperDownloading -> "Model İndiriliyor…"
+                                            !isWhisperReady -> "Önce Whisper Modelini İndir (~106 MB)"
                                             session.captureMode == RecitationCaptureMode.AYAH_BY_AYAH ->
                                                 "${session.currentAyah?.numberInSurah ?: 1}. Ayeti Canlı Oku"
-                                            isDualRefereeReady -> "Canlı Takibi Başlat (Hakem Modu)"
-                                            isFastReady -> "Canlı Takibi Başlat (Tilawi ONNX)"
                                             else -> "Canlı Takibi Başlat (Whisper ONNX)"
                                         }
                                     )

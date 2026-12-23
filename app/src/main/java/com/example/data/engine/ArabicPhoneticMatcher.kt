@@ -28,6 +28,7 @@ object ArabicPhoneticMatcher {
         MakhrajPairRule('ط', 'ت', 0.30f, "Kalın 'ط' (tı) ile ince 'ت' (te) harfini ayırt edin; 'ط' harfinde dil kökünü yukarı kaldırıp kalınlaştırın."),
         MakhrajPairRule('ص', 'س', 0.30f, "Kalın 'ص' (sad) ile ince 'س' (sin) harfini ayırt edin; 'ص' harfini dolgun ve kalın okuyun."),
         MakhrajPairRule('ض', 'د', 0.32f, "Kalın 'ض' (dad) ile ince 'د' (dal) çıkışını kontrol edin; 'ض' dil yanını üst azı dişlerine yaslayarak çıkar."),
+        MakhrajPairRule('ض', 'ص', 0.34f, "'ض' (dad) harfini ıslıklı 'ص' (sad) yerine dil yanını üst azı dişlerine yaslayarak kalın çıkarın."),
         MakhrajPairRule('ظ', 'ذ', 0.32f, "Peltek kalın 'ظ' (zı) ile peltek ince 'ذ' (zel) harfini ayırın; dil ucu üst ön dişlere değsin."),
         MakhrajPairRule('ظ', 'ز', 0.36f, "'ظ' peltek ve kalındır; keskin 'ز' (ze) sesiyle karıştırmadan dil ucunu dişlere dokundurun."),
         MakhrajPairRule('ذ', 'ز', 0.36f, "'ذ' (zel) peltek harftir; dil ucunu üst ön dişlerin ucuna dokundurarak okuyun."),

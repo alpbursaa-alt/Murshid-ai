@@ -4,15 +4,9 @@ import com.example.data.engine.AndroidStreamingAudioRecorder
 import com.example.data.engine.ArabicPhoneticMatcher
 import com.example.data.engine.ArabicQuranNormalizer
 import com.example.data.engine.AudioPreprocessor
-import com.example.data.engine.FastConformerCtcDecoder
-import com.example.data.engine.FastConformerModelManager
-import com.example.data.engine.FastConformerModelState
-import com.example.data.engine.FastConformerTranscriptionResult
 import com.example.data.engine.LocalQuranWordTracker
 import com.example.data.engine.LocalTeacherGuidanceEngine
 import com.example.data.engine.PcmToWavConverter
-import com.example.data.engine.RecitationRefereeEngine
-import com.example.data.engine.RefereeVerdict
 import com.example.data.engine.VadSegmentDecider
 import com.example.data.engine.WhisperBpeTokenizer
 import com.example.data.engine.WhisperMelSpectrogramExtractor
@@ -38,6 +32,7 @@ import com.example.domain.model.PracticeSession
 import com.example.domain.model.PracticeType
 import com.example.domain.model.QuranDatabaseStatus
 import com.example.domain.model.QuranReciters
+import com.example.domain.model.ReciterStyleCategory
 import com.example.domain.model.QuranWord
 import com.example.domain.model.ReadingBookmark
 import com.example.domain.model.RecitationCaptureMode
@@ -181,10 +176,19 @@ class LiveRecitationFoundationTest {
     }
 
     @Test
-    fun quranReciters_hasNineVerifiedRecitersAndZeroPaddedUrls() {
-        assertEquals(9, QuranReciters.all.size)
+    fun quranReciters_hasVerifiedRecitersMujawwadMuallimAndZeroPaddedUrls() {
+        assertEquals(23, QuranReciters.all.size)
         assertEquals(QuranReciters.DEFAULT_RECITER_ID, QuranReciters.byId(null).id)
         assertEquals(QuranReciters.DEFAULT_RECITER_ID, QuranReciters.byId("unknown.id").id)
+
+        // All IDs must be unique for DataStore persistence
+        assertEquals(QuranReciters.all.size, QuranReciters.all.map { it.id }.toSet().size)
+
+        // Style categories
+        val mujawwad = QuranReciters.byCategory(ReciterStyleCategory.MUJAWWAD)
+        val muallim = QuranReciters.byCategory(ReciterStyleCategory.MUALLIM)
+        assertEquals(4, mujawwad.size)
+        assertEquals(2, muallim.size)
 
         val alafasy = QuranReciters.byId("ar.alafasy")
         assertEquals(
@@ -196,6 +200,26 @@ class LiveRecitationFoundationTest {
         assertEquals(
             "https://everyayah.com/data/Husary_128kbps/112004.mp3",
             husary.buildAyahAudioUrl(surahNumber = 112, ayahNumber = 4)
+        )
+
+        val minshawiMujawwad = QuranReciters.byId("ar.minshawimujawwad")
+        assertEquals(ReciterStyleCategory.MUJAWWAD, minshawiMujawwad.styleCategory)
+        assertEquals(
+            "https://everyayah.com/data/Minshawy_Mujawwad_192kbps/001001.mp3",
+            minshawiMujawwad.buildAyahAudioUrl(surahNumber = 1, ayahNumber = 1)
+        )
+
+        val husaryMujawwad = QuranReciters.byId("ar.husarymujawwad")
+        assertEquals(
+            "https://everyayah.com/data/Husary_128kbps_Mujawwad/036001.mp3",
+            husaryMujawwad.buildAyahAudioUrl(surahNumber = 36, ayahNumber = 1)
+        )
+
+        val husaryMuallim = QuranReciters.byId("ar.husarymuallim")
+        assertEquals(ReciterStyleCategory.MUALLIM, husaryMuallim.styleCategory)
+        assertEquals(
+            "https://everyayah.com/data/Husary_Muallim_128kbps/114001.mp3",
+            husaryMuallim.buildAyahAudioUrl(surahNumber = 114, ayahNumber = 1)
         )
     }
 
@@ -528,119 +552,161 @@ class LiveRecitationFoundationTest {
     }
 
     @Test
-    fun fastConformerModelManager_andCtcDecoder_parseArrayAndObjectVocabsAndScoreConfidence() {
-        assertEquals(2, FastConformerModelManager.MODEL_FILE_SPECS.size)
-        val dl = FastConformerModelState.Downloading(
-            downloadedBytes = 46_000_000L,
-            totalBytes = 92_000_000L,
-            currentFileLabelTr = "FastConformer Akustik Model",
-            fileIndex = 1,
-            fileCount = 2
-        )
-        assertEquals(0.5f, dl.progressFraction, 0.001f)
+    fun whisperMelSpectrogramExtractor_matchesDirectNaiveDftReference() {
+        val sampleRate = WhisperMelSpectrogramExtractor.SAMPLE_RATE
+        val nFft = WhisperMelSpectrogramExtractor.N_FFT
+        val halfFft = nFft / 2
+        val hop = WhisperMelSpectrogramExtractor.HOP_LENGTH
+        val nMels = WhisperMelSpectrogramExtractor.N_MELS
+        val nFrames = WhisperMelSpectrogramExtractor.N_FRAMES
 
-        // Array vocab with SentencePiece space prefix (U+2581) and blank at index 3
-        val arrayVocab = """["▁بسم", "▁الله", "<unk>", "<blk>"]"""
-        val decoder = FastConformerCtcDecoder.fromJsonString(arrayVocab)
-        assertEquals(3, decoder.blankId)
+        // Multi-tone signal (440 Hz + 1250 Hz + 3100 Hz)
+        val signal = FloatArray(sampleRate / 2) { i ->
+            (0.35 * sin(2.0 * PI * 440.0 * i / sampleRate) +
+                0.25 * sin(2.0 * PI * 1250.0 * i / sampleRate) +
+                0.15 * sin(2.0 * PI * 3100.0 * i / sampleRate)).toFloat()
+        }
 
-        // 5 frames: [0, 0 (repeat collapsed), 3 (blank), 1, 3 (blank)]
-        val vocabSize = 4
-        val logProbs = FloatArray(5 * vocabSize) { -8.0f }
-        // frame 0: token 0 with logProb -0.1 (~0.905)
-        logProbs[0 * vocabSize + 0] = -0.1f
-        // frame 1: repeated token 0 (must collapse)
-        logProbs[1 * vocabSize + 0] = -0.05f
-        // frame 2: blank (3)
-        logProbs[2 * vocabSize + 3] = -0.01f
-        // frame 3: token 1 with logProb -0.5 (~0.606)
-        logProbs[3 * vocabSize + 1] = -0.5f
-        // frame 4: blank (3)
-        logProbs[4 * vocabSize + 3] = -0.01f
+        val actual = WhisperMelSpectrogramExtractor.extractLogMelFeatures(signal)
 
-        val decoded = decoder.decodeGreedyWithConfidence(logProbs, numFrames = 5, vocabSize = vocabSize)
-        assertEquals("بسم الله", decoded.textArabic)
-        assertEquals(2, decoded.emittedTokenCount)
-        assertEquals(2, decoded.wordConfidences.size)
-        assertTrue(decoded.wordConfidences[0].confidence > 0.85f)
-        assertTrue(decoded.wordConfidences[1].confidence in 0.55f..0.65f)
-        assertTrue(decoded.meanConfidence in 0.70f..0.80f)
+        // Independent brute-force 400-point DFT + Slaney Mel filterbank for frame 20
+        val frame = 20
+        val center = frame * hop
+        val windowed = DoubleArray(nFft) { n ->
+            val rawIdx = center - halfFft + n
+            val s = when {
+                rawIdx in signal.indices -> signal[rawIdx].toDouble()
+                rawIdx >= signal.size -> 0.0
+                else -> if (-rawIdx < signal.size) signal[-rawIdx].toDouble() else 0.0
+            }
+            val w = 0.5 * (1.0 - kotlin.math.cos(2.0 * PI * n / nFft))
+            s * w
+        }
 
-        // Object vocab (piece -> id)
-        val objVocab = """{"▁قل": 0, "▁هو": 1, "<blk>": 2}"""
-        val objDecoder = FastConformerCtcDecoder.fromJsonString(objVocab)
-        assertEquals(2, objDecoder.blankId)
+        val nFreqs = nFft / 2 + 1
+        val refMagSq = DoubleArray(nFreqs) { k ->
+            var re = 0.0
+            var im = 0.0
+            for (n in 0 until nFft) {
+                val angle = -2.0 * PI * k * n / nFft
+                re += windowed[n] * kotlin.math.cos(angle)
+                im += windowed[n] * kotlin.math.sin(angle)
+            }
+            re * re + im * im
+        }
+
+        // Compute global max from actual output (pre-normalization recovery via active bins)
+        // Verify relative differences between all 80 mel bins at frame 20 match brute-force DFT
+        fun hzToMel(f: Double): Double {
+            val fSp = 200.0 / 3.0
+            val minLogHz = 1000.0
+            val minLogMel = minLogHz / fSp
+            val logStep = kotlin.math.ln(6.4) / 27.0
+            return if (f >= minLogHz) minLogMel + kotlin.math.ln(f / minLogHz) / logStep else f / fSp
+        }
+        fun melToHz(m: Double): Double {
+            val fSp = 200.0 / 3.0
+            val minLogHz = 1000.0
+            val minLogMel = minLogHz / fSp
+            val logStep = kotlin.math.ln(6.4) / 27.0
+            return if (m >= minLogMel) minLogHz * kotlin.math.exp(logStep * (m - minLogMel)) else fSp * m
+        }
+
+        val fftFreqs = DoubleArray(nFreqs) { k -> (sampleRate / 2.0) * k / (nFreqs - 1) }
+        val minMel = hzToMel(0.0)
+        val maxMel = hzToMel(sampleRate / 2.0)
+        val hzPts = DoubleArray(nMels + 2) { i -> melToHz(minMel + (maxMel - minMel) * i / (nMels + 1)) }
+
+        val refLog = DoubleArray(nMels) { m ->
+            val lower = hzPts[m]
+            val c = hzPts[m + 1]
+            val upper = hzPts[m + 2]
+            val enorm = 2.0 / (upper - lower)
+            var energy = 0.0
+            for (k in 0 until nFreqs) {
+                val f = fftFreqs[k]
+                val tri = kotlin.math.max(0.0, kotlin.math.min((f - lower) / (c - lower), (upper - f) / (upper - c)))
+                energy += tri * enorm * refMagSq[k]
+            }
+            kotlin.math.log10(kotlin.math.max(energy, 1e-10))
+        }
+
+        val globalMaxRef = refLog.maxOrNull() ?: 0.0
+        val clampFloorRef = globalMaxRef - 8.0
+        val maxDiff = (0 until nMels).maxOf { m ->
+            val refNorm = ((kotlin.math.max(refLog[m], clampFloorRef) + 4.0) / 4.0).toFloat()
+            val actNorm = actual[m * nFrames + frame]
+            // Only compare active bins clearly above the clamped noise floor (where globalMax across frames could differ slightly)
+            if (refLog[m] > globalMaxRef - 6.0) kotlin.math.abs(refNorm - actNorm) else 0f
+        }
+        assertTrue("Bluestein FFT mel features must match direct 400-pt DFT closely (maxDiff=$maxDiff)", maxDiff < 0.02f)
     }
 
     @Test
-    fun recitationRefereeEngine_handlesCascadeSummoningAndDualModelArbitration() {
-        val referee = RecitationRefereeEngine()
-        val expected = listOf(
-            AlignedQuranWord(0, 1, 1, 1, "بِسْمِ", status = WordAlignmentStatus.ACTIVE),
-            AlignedQuranWord(1, 1, 1, 2, "ٱللَّهِ", status = WordAlignmentStatus.PENDING),
-            AlignedQuranWord(2, 1, 1, 3, "ٱلرَّحْمَٰنِ", status = WordAlignmentStatus.PENDING),
-            AlignedQuranWord(3, 1, 1, 4, "ٱلرَّحِيمِ", status = WordAlignmentStatus.PENDING)
-        )
+    fun strictMatching_rejectsWrongWordsAndAlefDifferencesWhileKeepingUthmaniDaggerAlef() {
+        // Distinct words that differ by alef MUST NOT score >= 0.90!
+        assertTrue(ArabicQuranNormalizer.similarity("قَالَ", "قُلْ") < 0.75f)
+        assertTrue(ArabicQuranNormalizer.similarity("كَانَ", "كُنْ") < 0.75f)
+        assertTrue(ArabicQuranNormalizer.similarity("قَاتَلُوا", "قَتَلُوا") < 0.90f)
+        assertTrue(ArabicQuranNormalizer.similarity("لَا", "لِ") < 0.75f)
 
-        // 1. High-conf full FastConformer match skips Whisper
-        val fastHigh = FastConformerTranscriptionResult(
-            textArabic = "بسم الله الرحمن الرحيم",
-            meanConfidence = 0.94f,
-            minTokenConfidence = 0.88f,
-            wordConfidences = emptyList(),
-            latencyMs = 110L,
-            frameCount = 40
-        )
-        assertFalse(referee.shouldSummonWhisperReferee(fastHigh, expected))
+        // Genuine Uthmani dagger-alef spellings STILL match at 1.0
+        assertEquals(1f, ArabicQuranNormalizer.similarity("ٱلرَّحْمَٰنِ", "الرحمان"), 0.001f)
+        assertEquals(1f, ArabicQuranNormalizer.similarity("ٱلرَّحْمَٰنِ", "الرحمن"), 0.001f)
+        assertEquals(1f, ArabicQuranNormalizer.similarity("مَٰلِكِ", "مالك"), 0.001f)
+        assertEquals(1f, ArabicQuranNormalizer.similarity("ٱلْعَٰلَمِينَ", "العالمين"), 0.001f)
 
-        // 2. Low-conf or mismatch summons Whisper
-        val fastLow = fastHigh.copy(meanConfidence = 0.68f)
-        assertTrue(referee.shouldSummonWhisperReferee(fastLow, expected))
-        val fastMismatch = fastHigh.copy(textArabic = "بسم الله الغفور الرحيم")
-        assertTrue(referee.shouldSummonWhisperReferee(fastMismatch, expected))
-
-        // 3. AGREED_CORRECT prefers Whisper vocalized text
-        val whisperCorrect = WhisperTranscriptionResult(
-            textArabic = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ",
-            latencyMs = 620L,
-            tokenCount = 12
-        )
-        val agreed = referee.arbitrateDual(expected, fastHigh, whisperCorrect)
-        assertEquals(RefereeVerdict.AGREED_CORRECT, agreed.verdict)
-        assertEquals(whisperCorrect.textArabic, agreed.selectedTranscriptArabic)
-        assertFalse(agreed.confirmedByBothModels)
-
-        // 4. DISAGREEMENT_WHISPER_OK suppresses false positive when Whisper hears expected ayah
-        val whisperCorrected = referee.arbitrateDual(expected, fastMismatch, whisperCorrect)
-        assertEquals(RefereeVerdict.DISAGREEMENT_WHISPER_OK, whisperCorrected.verdict)
-        assertFalse(whisperCorrected.confirmedByBothModels)
-
-        // 5. AGREED_MISTAKE when both models hear the same wrong word
-        val whisperSameWrong = WhisperTranscriptionResult("بسم الله الغفور الرحيم", 640L, 10)
-        val confirmedErr = referee.arbitrateDual(expected, fastMismatch, whisperSameWrong)
-        assertEquals(RefereeVerdict.AGREED_MISTAKE, confirmedErr.verdict)
-        assertTrue(confirmedErr.confirmedByBothModels)
-
-        // 6. DISAGREEMENT_UNCERTAIN softens disagreed word to amber caution
-        val fastOther = fastHigh.copy(textArabic = "بسم الله الكريم الرحيم", meanConfidence = 0.55f)
-        val whisperOther = WhisperTranscriptionResult("بسم الله الشكور الرحيم", 600L, 10)
-        val uncertain = referee.arbitrateDual(expected, fastOther, whisperOther)
-        assertEquals(RefereeVerdict.DISAGREEMENT_UNCERTAIN, uncertain.verdict)
-        assertTrue(uncertain.softenToCautionGlobalIndices.contains(2))
-
-        // Verify LocalQuranWordTracker softens disagreed index to NEEDS_ATTENTION (UNCERTAIN_AUDIO) instead of red WRONG_WORD
         val tracker = LocalQuranWordTracker()
-        val tracked = tracker.processTranscript(
-            utteranceId = 9,
-            transcriptArabic = uncertain.selectedTranscriptArabic,
-            isFinal = true,
-            words = expected,
-            timestampSeconds = 4,
-            sourceLabelOverrideTr = uncertain.sourceLabelTr,
-            softenToCautionGlobalIndices = uncertain.softenToCautionGlobalIndices
+
+        // Intentionally reading الرجيم instead of الرحيم MUST be flagged RED (WRONG_WORD), never green!
+        val rahimWords = listOf(AlignedQuranWord(0, 1, 1, 4, "ٱلرَّحِيمِ", status = WordAlignmentStatus.ACTIVE))
+        val rahimRes = tracker.processTranscript(1, "الرجيم", isFinal = true, words = rahimWords, timestampSeconds = 1)
+        assertEquals(WordAlignmentStatus.WRONG_WORD, rahimRes.updatedWords[0].status)
+        assertEquals(FindingCategory.CONFIRMED_TEXTUAL_MISTAKE, rahimRes.newFindings.first().category)
+
+        // المتقون vs المتقين MUST be flagged RED (WRONG_WORD), never green!
+        tracker.reset(0)
+        val muttaqinWords = listOf(AlignedQuranWord(0, 2, 2, 4, "لِّلْمُتَّقِينَ", status = WordAlignmentStatus.ACTIVE))
+        val muttaqinRes = tracker.processTranscript(2, "للمتقون", isFinal = true, words = muttaqinWords, timestampSeconds = 2)
+        assertEquals(WordAlignmentStatus.WRONG_WORD, muttaqinRes.updatedWords[0].status)
+
+        // تؤمنون vs يؤمنون MUST be flagged RED (WRONG_WORD), never green!
+        tracker.reset(0)
+        val yuminunWords = listOf(AlignedQuranWord(0, 2, 3, 2, "يُؤْمِنُونَ", status = WordAlignmentStatus.ACTIVE))
+        val yuminunRes = tracker.processTranscript(3, "تؤمنون", isFinal = true, words = yuminunWords, timestampSeconds = 3)
+        assertEquals(WordAlignmentStatus.WRONG_WORD, yuminunRes.updatedWords[0].status)
+
+        // ض/ص swap MUST be flagged AMBER (NEEDS_ATTENTION) with Turkish tip, never green!
+        tracker.reset(0)
+        val dhallinWords = listOf(AlignedQuranWord(0, 1, 7, 9, "ٱلضَّآلِّينَ", status = WordAlignmentStatus.ACTIVE))
+        val dhallinRes = tracker.processTranscript(4, "الصالين", isFinal = true, words = dhallinWords, timestampSeconds = 4)
+        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, dhallinRes.updatedWords[0].status)
+        assertTrue(dhallinRes.newFindings.first().titleTr.contains("Mahreç"))
+
+        // Previous wrong word must NOT swallow a correctly read next word
+        tracker.reset(0)
+        val seqWords = listOf(
+            AlignedQuranWord(0, 1, 3, 1, "ٱلرَّحْمَٰنِ", status = WordAlignmentStatus.ACTIVE),
+            AlignedQuranWord(1, 1, 3, 2, "ٱلرَّحِيمِ", status = WordAlignmentStatus.PENDING)
         )
-        assertEquals(WordAlignmentStatus.NEEDS_ATTENTION, tracked.updatedWords[2].status)
-        assertEquals(FindingCategory.UNCERTAIN_AUDIO, tracked.newFindings.first().category)
+        val seq1 = tracker.processTranscript(5, "الرحيم", isFinal = true, words = seqWords, timestampSeconds = 5)
+        // Word 0 skipped -> OMITTED, word 1 -> RECOGNIZED (via lookahead, exact match)
+        assertEquals(WordAlignmentStatus.OMITTED, seq1.updatedWords[0].status)
+        assertEquals(WordAlignmentStatus.RECOGNIZED, seq1.updatedWords[1].status)
+    }
+
+    @Test
+    fun audioPreprocessor_hasSmoothGainTransitionsWithoutBlockStepping() {
+        val sampleRate = 16_000
+        // Smooth burst transitioning from quiet (0.004) to speech level (0.05) across 320-sample boundary
+        val burst = FloatArray(sampleRate) { i ->
+            val amp = if (i < 320) 0.004f else 0.05f
+            (amp * sin(2.0 * PI * 300.0 * i / sampleRate)).toFloat()
+        }
+        val processed = AudioPreprocessor.process(burst)
+        // Check sample-to-sample continuity around the 320-sample boundary (no zipper step spike)
+        val maxStep = (300..340).maxOf { i -> kotlin.math.abs(processed[i] - processed[i - 1]) }
+        assertTrue("Gain transition across 20ms frame boundary must stay smooth (maxStep=$maxStep)", maxStep < 0.08f)
     }
 
     private fun encodeGpt2Bytes(bytes: ByteArray): String {

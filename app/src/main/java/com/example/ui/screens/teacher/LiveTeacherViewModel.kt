@@ -2,7 +2,6 @@ package com.example.ui.screens.teacher
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.engine.FastConformerModelState
 import com.example.data.engine.WhisperModelState
 import com.example.domain.engine.AudioPlaybackState
 import com.example.domain.engine.ReferenceAudioPlayer
@@ -23,7 +22,6 @@ class LiveTeacherViewModel(
 
     val session: StateFlow<LiveRecitationSessionSnapshot> = liveRecitationRepository.session
     val whisperModelState: StateFlow<WhisperModelState> = liveRecitationRepository.whisperModelState
-    val fastConformerModelState: StateFlow<FastConformerModelState> = liveRecitationRepository.fastConformerModelState
     val playbackState: StateFlow<AudioPlaybackState> = referenceAudioPlayer.playbackState
 
     private val _noticeMessageTr = MutableStateFlow<String?>(null)
@@ -40,23 +38,6 @@ class LiveTeacherViewModel(
     fun deleteWhisperModel() {
         liveRecitationRepository.deleteWhisperModel()
         _noticeMessageTr.value = "Whisper Kur’an modeli cihazdan silindi."
-    }
-
-    fun downloadFastConformerModel() {
-        liveRecitationRepository.downloadFastConformerModel()
-    }
-
-    fun cancelFastConformerModelDownload() {
-        liveRecitationRepository.cancelFastConformerModelDownload()
-    }
-
-    fun deleteFastConformerModel() {
-        liveRecitationRepository.deleteFastConformerModel()
-        _noticeMessageTr.value = "Tilawi FastConformer modeli cihazdan silindi."
-    }
-
-    fun downloadBothModels() {
-        liveRecitationRepository.downloadBothModels()
     }
 
     init {

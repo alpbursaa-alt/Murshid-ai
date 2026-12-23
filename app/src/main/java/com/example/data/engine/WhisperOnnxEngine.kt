@@ -26,7 +26,10 @@ data class WhisperConfig(
 data class WhisperTranscriptionResult(
     val textArabic: String,
     val latencyMs: Long,
-    val tokenCount: Int
+    val tokenCount: Int,
+    val avgLogProb: Float = 0f,
+    val noSpeechProb: Float = 0f,
+    val filteredAsSilence: Boolean = false
 )
 
 /**
@@ -154,7 +157,7 @@ class WhisperOnnxEngine(
         val rawSamples = WhisperMelSpectrogramExtractor.pcm16LeToFloatArray(pcmBytes)
         val cleanedSamples = AudioPreprocessor.process(rawSamples)
         val audioDurationSec = (cleanedSamples.size.toFloat() / WhisperMelSpectrogramExtractor.SAMPLE_RATE.toFloat())
-        val dynamicCap = (audioDurationSec * 22f).toInt().coerceIn(16, maxNewTokens)
+        val dynamicCap = (audioDurationSec * 26f).toInt().coerceIn(24, maxNewTokens)
 
         currentCoroutineContext().ensureActive()
         val melFeatures = WhisperMelSpectrogramExtractor.extractLogMelFeatures(cleanedSamples)
@@ -178,7 +181,7 @@ class WhisperOnnxEngine(
                     encResult = enc.run(mapOf(encoderInputName to melTensor))
                     val encoderHiddenStates = encResult[0] as OnnxTensor
 
-                    val generatedIds = runGreedyMergedDecoder(
+                    val decodeOut = runGreedyMergedDecoder(
                         env = env,
                         decoder = dec,
                         encoderHiddenStates = encoderHiddenStates,
@@ -187,12 +190,16 @@ class WhisperOnnxEngine(
                         previousContextArabic = previousContextArabic
                     )
 
-                    val arabicText = tok.decode(generatedIds)
+                    val filtered = decodeOut.filteredAsSilence
+                    val arabicText = if (filtered) "" else tok.decode(decodeOut.tokenIds)
                     val latency = System.currentTimeMillis() - startMs
                     WhisperTranscriptionResult(
                         textArabic = arabicText,
                         latencyMs = latency,
-                        tokenCount = generatedIds.size
+                        tokenCount = if (filtered) 0 else decodeOut.tokenIds.size,
+                        avgLogProb = decodeOut.avgLogProb,
+                        noSpeechProb = decodeOut.noSpeechProb,
+                        filteredAsSilence = filtered
                     )
                 } finally {
                     runCatching { encResult?.close() }
@@ -202,6 +209,20 @@ class WhisperOnnxEngine(
         }
     }
 
+    private data class DecodeOutput(
+        val tokenIds: List<Int>,
+        val avgLogProb: Float,
+        val noSpeechProb: Float,
+        val filteredAsSilence: Boolean
+    )
+
+    private data class TokenStepChoice(
+        val tokenId: Int,
+        val rawTopTokenId: Int,
+        val logProb: Float,
+        val noSpeechProb: Float
+    )
+
     private suspend fun runGreedyMergedDecoder(
         env: OrtEnvironment,
         decoder: OrtSession,
@@ -209,7 +230,7 @@ class WhisperOnnxEngine(
         tokenizer: WhisperBpeTokenizer,
         maxNewTokens: Int,
         previousContextArabic: String?
-    ): List<Int> {
+    ): DecodeOutput {
         val prompt = tokenizer.promptTokenIdsArabicWithContext(previousContextArabic)
         val generated = mutableListOf<Int>()
 
@@ -223,6 +244,11 @@ class WhisperOnnxEngine(
         var currentDecoderPastTensors = mutableMapOf<String, OnnxTensor>()
         var firstStepResult: OrtSession.Result? = null
         var activeStepResult: OrtSession.Result? = null
+
+        var firstNoSpeechProb = 0f
+        var logProbSum = 0.0
+        var logProbCount = 0
+        var hitNoSpeechStart = false
 
         try {
             val emptyShape = longArrayOf(1L, config.decoderAttentionHeads.toLong(), 0L, config.headDim.toLong())
@@ -280,9 +306,17 @@ class WhisperOnnxEngine(
                     runCatching { useCacheTensor?.close() }
                 }
 
-                // Extract greedy argmax from last sequence position of logits
+                // Extract greedy argmax and confidence statistics from last sequence position of logits
                 val logitsTensor = stepResult[0] as OnnxTensor
-                val nextTokenId = argMaxLastPosition(logitsTensor, tokenizer)
+                val choice = selectTokenWithConfidence(logitsTensor, tokenizer, computeNoSpeech = step == 0)
+                val nextTokenId = choice.tokenId
+
+                if (step == 0) {
+                    firstNoSpeechProb = choice.noSpeechProb
+                    if (choice.rawTopTokenId == tokenizer.noSpeechTokenId && firstNoSpeechProb > 0.55f) {
+                        hitNoSpeechStart = true
+                    }
+                }
 
                 // Release old intermediate decoder result (keep step 0 result alive for encoder KV cache!)
                 if (step == 0) {
@@ -310,10 +344,15 @@ class WhisperOnnxEngine(
                 }
                 currentDecoderPastTensors = nextDecoderPast
 
+                if (hitNoSpeechStart) {
+                    break
+                }
                 if (nextTokenId == config.eosTokenId || nextTokenId == tokenizer.endOfTextId) {
                     break
                 }
                 generated.add(nextTokenId)
+                logProbSum += choice.logProb.toDouble()
+                logProbCount++
 
                 // Anti-hallucination repetition guard
                 if (isRepetitionLoop(generated)) {
@@ -329,10 +368,24 @@ class WhisperOnnxEngine(
             emptyPastTensors.forEach { runCatching { it.close() } }
         }
 
-        return generated
+        val avgLogProb = if (logProbCount > 0) (logProbSum / logProbCount).toFloat() else 0f
+        val lowConfidenceHallucination = hitNoSpeechStart ||
+            (firstNoSpeechProb > 0.65f && avgLogProb < -0.90f) ||
+            (logProbCount >= 2 && avgLogProb < -1.55f)
+
+        return DecodeOutput(
+            tokenIds = generated,
+            avgLogProb = avgLogProb,
+            noSpeechProb = firstNoSpeechProb,
+            filteredAsSilence = lowConfidenceHallucination
+        )
     }
 
-    private fun argMaxLastPosition(logitsTensor: OnnxTensor, tokenizer: WhisperBpeTokenizer): Int {
+    private fun selectTokenWithConfidence(
+        logitsTensor: OnnxTensor,
+        tokenizer: WhisperBpeTokenizer,
+        computeNoSpeech: Boolean
+    ): TokenStepChoice {
         val shape = logitsTensor.info.shape
         val seqLen = if (shape.size >= 3) shape[1].toInt() else 1
         val vocabSize = if (shape.size >= 3) shape[2].toInt() else shape.last().toInt()
@@ -341,24 +394,54 @@ class WhisperOnnxEngine(
 
         var bestId = tokenizer.endOfTextId
         var bestVal = Float.NEGATIVE_INFINITY
+        var rawTopId = tokenizer.endOfTextId
+        var rawMaxVal = Float.NEGATIVE_INFINITY
         val limit = min(vocabSize, buf.limit() - offset)
+
         for (i in 0 until limit) {
+            val v = buf.get(offset + i)
+            if (v > rawMaxVal) {
+                rawMaxVal = v
+                rawTopId = i
+            }
             // Suppress non-lexical timestamp/language/nospeech tokens except EOS
             if (i != tokenizer.endOfTextId && i != config.eosTokenId && tokenizer.isSpecialOrTimestamp(i)) {
                 continue
             }
-            val v = buf.get(offset + i)
             if (v > bestVal) {
                 bestVal = v
                 bestId = i
             }
         }
-        return bestId
+
+        var sumExp = 0.0
+        for (i in 0 until limit) {
+            sumExp += kotlin.math.exp((buf.get(offset + i) - rawMaxVal).toDouble())
+        }
+        val logDenom = rawMaxVal.toDouble() + kotlin.math.ln(sumExp.coerceAtLeast(1e-12))
+        val bestLogProb = (bestVal.toDouble() - logDenom).toFloat()
+        val noSpeechProb = if (computeNoSpeech && tokenizer.noSpeechTokenId in 0 until limit) {
+            val nsLogit = buf.get(offset + tokenizer.noSpeechTokenId).toDouble()
+            kotlin.math.exp(nsLogit - logDenom).toFloat().coerceIn(0f, 1f)
+        } else 0f
+
+        return TokenStepChoice(
+            tokenId = bestId,
+            rawTopTokenId = rawTopId,
+            logProb = bestLogProb,
+            noSpeechProb = noSpeechProb
+        )
     }
 
     private fun isRepetitionLoop(tokens: List<Int>): Boolean {
         val n = tokens.size
         if (n >= 4 && tokens[n - 1] == tokens[n - 2] && tokens[n - 2] == tokens[n - 3] && tokens[n - 3] == tokens[n - 4]) {
+            return true
+        }
+        if (n >= 8 &&
+            tokens[n - 1] == tokens[n - 3] && tokens[n - 3] == tokens[n - 5] && tokens[n - 5] == tokens[n - 7] &&
+            tokens[n - 2] == tokens[n - 4] && tokens[n - 4] == tokens[n - 6] && tokens[n - 6] == tokens[n - 8]
+        ) {
             return true
         }
         if (n >= 9) {

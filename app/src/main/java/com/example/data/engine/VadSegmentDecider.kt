@@ -7,8 +7,8 @@ package com.example.data.engine
 class VadSegmentDecider(
     private val speechThresholdDb: Double = 38.0,
     private val minSpeechDurationMs: Long = 1_400L,
-    private val trailingSilenceToCutMs: Long = 900L,
-    private val maxSegmentDurationMs: Long = 12_000L
+    private val trailingSilenceToCutMs: Long = 1_150L,
+    private val maxSegmentDurationMs: Long = 15_000L
 ) {
     private var accumulatedSpeechMs: Long = 0L
     private var trailingSilenceMs: Long = 0L

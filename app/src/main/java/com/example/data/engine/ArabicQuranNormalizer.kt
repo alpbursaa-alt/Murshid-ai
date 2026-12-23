@@ -54,9 +54,36 @@ object ArabicQuranNormalizer {
             }
     }
 
+    // Exact verified Uthmani defective-alef/waw orthography variants (never blind alef-stripping!)
+    private val UTHMANI_ORTHO_EQUIVALENTS: Map<String, Set<String>> = mapOf(
+        "الرحمن" to setOf("الرحمان"),
+        "الرحمان" to setOf("الرحمن"),
+        "ملك" to setOf("مالك"),
+        "مالك" to setOf("ملك"),
+        "العلمين" to setOf("العالمين"),
+        "العالمين" to setOf("العلمين"),
+        "السموت" to setOf("السماوات", "السموات"),
+        "الصلوه" to setOf("الصلاه"),
+        "الزكوه" to setOf("الزكاه"),
+        "الحيوه" to setOf("الحياه"),
+        "الغدوه" to setOf("الغداه"),
+        "النجوه" to setOf("النجاه"),
+        "مشكوه" to setOf("مشكاه"),
+        "الربوا" to setOf("الربا"),
+        "اله" to setOf("الاه"),
+        "ذلك" to setOf("ذالك"),
+        "هذا" to setOf("هاذا"),
+        "لكن" to setOf("لاكن"),
+        "اوليك" to setOf("اولايك"),
+        "هولا" to setOf("هاولا"),
+        "طه" to setOf("طاه"),
+        "يس" to setOf("ياسين")
+    )
+
     /**
      * Normalized Levenshtein similarity in [0.0, 1.0].
-     * Also handles Uthmani omitted-alef spellings (e.g., "الرحمن" vs "الرحمان", "ملك" vs "مالك").
+     * Handles genuine Uthmani dagger-alef (\u0670) expansions (e.g., "ٱلرَّحْمَٰنِ" vs "الرحمان",
+     * "مَٰلِكِ" vs "مالك") without blindly stripping alef from distinct words like "قال" vs "قل".
      */
     fun similarity(expectedRaw: String, spokenRaw: String): Float {
         val a = normalize(expectedRaw)
@@ -65,14 +92,34 @@ object ArabicQuranNormalizer {
         if (a.isEmpty() || b.isEmpty()) return 0f
         if (a == b) return 1f
 
-        // Compare both raw normalized and alef-relaxed forms (helps with Uthmani dagger alef)
-        val baseSim = normalizedLevenshtein(a, b)
-        val aNoAlef = a.replace("ا", "")
-        val bNoAlef = b.replace("ا", "")
-        if (aNoAlef.isNotEmpty() && aNoAlef == bNoAlef) {
-            return max(baseSim, 0.90f)
+        // Check genuine Uthmani dagger-alef expansion on expected word (and on spoken if emitted)
+        val expExpanded = if (expectedRaw.contains('\u0670')) {
+            normalize(expectedRaw.replace("\u0670", "ا"))
+        } else null
+        if (expExpanded != null && expExpanded == b) {
+            return 1f
         }
-        return baseSim
+        val spkExpanded = if (spokenRaw.contains('\u0670')) {
+            normalize(spokenRaw.replace("\u0670", "ا"))
+        } else null
+        if (spkExpanded != null && (spkExpanded == a || spkExpanded == expExpanded)) {
+            return 1f
+        }
+
+        // Check exact verified Uthmani spelling equivalents
+        if (UTHMANI_ORTHO_EQUIVALENTS[a]?.contains(b) == true ||
+            UTHMANI_ORTHO_EQUIVALENTS[b]?.contains(a) == true
+        ) {
+            return 1f
+        }
+
+        // Return strict normalized Levenshtein against the closer of normalized vs dagger-alef-expanded form
+        val baseSim = normalizedLevenshtein(a, b)
+        return if (expExpanded != null && expExpanded.isNotEmpty() && expExpanded != a) {
+            max(baseSim, normalizedLevenshtein(expExpanded, b))
+        } else {
+            baseSim
+        }
     }
 
     private fun normalizedLevenshtein(a: String, b: String): Float {

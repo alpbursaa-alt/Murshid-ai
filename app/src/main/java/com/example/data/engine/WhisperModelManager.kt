@@ -91,6 +91,14 @@ class WhisperModelManager(
 
     init {
         refreshStatus()
+        scope.launch {
+            runCatching {
+                val legacyDir = File(appContext.filesDir, "models/tilawi-fastconformer-quran")
+                if (legacyDir.exists()) {
+                    legacyDir.deleteRecursively()
+                }
+            }
+        }
     }
 
     fun setOnModelInvalidatedListener(listener: () -> Unit) {
